@@ -5,7 +5,9 @@
 #include <string.h>
 #include <strings.h>
 
+#include "api.h"
 #include "config.h"
+#include "extgame.h"
 #include "http.h"
 #include "java.h"
 #include "ping.h"
@@ -45,6 +47,25 @@ void game_session_get(game_session *out) {
 }
 
 int game_session_crashed(const game_session *s) { return s->finished && (s->exit_code != 0 || s->crash[0]); }
+
+void game_session_begin(const game_session *s) {
+    pthread_mutex_lock(&g_sess_mu);
+    g_sess = *s;
+    g_sess.running = 1;
+    g_sess.finished = 0;
+    g_sess.started = (long long)time(NULL);
+    pthread_mutex_unlock(&g_sess_mu);
+    report_game_state(1);
+}
+
+void game_session_end(int exit_code) {
+    pthread_mutex_lock(&g_sess_mu);
+    g_sess.running = 0;
+    g_sess.finished = 1;
+    g_sess.exit_code = exit_code;
+    pthread_mutex_unlock(&g_sess_mu);
+    report_game_state(0);
+}
 
 /* Rapport de plantage le plus récent écrit depuis since : un .txt de crash-reports, sinon un hs_err_pid (plantage de Java) */
 static void find_crash(const char *inst, long long since, char *out, size_t n) {
@@ -503,6 +524,7 @@ static int mentions_quick_play(const cJSON *version) {
 /* ---------- lancement ---------- */
 
 int game_launch(const account *acc, const pack *p, const launch_opts *opts) {
+    if (pack_is_game(p)) return extgame_launch(acc, p, opts);
     int rc = -1;
     const char *mc = p->mc_version;
     char *root = game_shared_dir();
@@ -584,6 +606,7 @@ int game_launch(const account *acc, const pack *p, const launch_opts *opts) {
 
     /* 6. Fichiers du pack et serveur */
     if (pack_sync(p, inst) != 0) goto out;
+    api_pack_installed(p);
     char um_report[512];
     usermods_apply(p, inst, um_report, sizeof um_report); /* mods ajoutés par le joueur : jamais bloquant */
     essential_auto_update(p, inst);
@@ -694,7 +717,13 @@ int game_launch(const account *acc, const pack *p, const launch_opts *opts) {
     pthread_mutex_unlock(&g_sess_mu);
 
     report_game_state(1);
-    int code = run_process_log(argv.v, inst, out_log);
+    /* API locale : les mods qui veulent parler au launcher trouvent l'adresse et le jeton dans l'environnement */
+    char api_tok[80] = "";
+    strvec env = {0};
+    if (api_session_open(p, api_tok, sizeof api_tok) == 0) api_session_env(api_tok, p, inst, &env);
+    int code = run_process_env(argv.v, inst, out_log, (const char *const *)env.v);
+    api_session_close(api_tok);
+    sv_free(&env);
     free(out_log);
     pthread_mutex_lock(&g_sess_mu);
     g_sess.running = 0;

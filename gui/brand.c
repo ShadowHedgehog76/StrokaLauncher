@@ -55,6 +55,15 @@ static void paint_logo(int w, int h, const void *ud) {
 
 int brand_logo(const char *path, int size) { return render_png(path, size, size, paint_logo, NULL); }
 
+/* Icône de la barre des menus / zone de notification : le cube seul, sur fond transparent */
+static void paint_tray(int w, int h, const void *ud) {
+    (void)ud;
+    float s = (float)w;
+    icon_cube((Vector2){s / 2, h / 2.0f + s * 0.02f}, s * 0.9f, (Color){255, 176, 70, 255}, C_ACCENT, C_ACCENT2);
+}
+
+int brand_tray_icon(const char *path, int size) { return render_png(path, size, size, paint_tray, NULL); }
+
 /* ---------- bannière ---------- */
 
 static void paint_banner(int w, int h, const void *ud) {

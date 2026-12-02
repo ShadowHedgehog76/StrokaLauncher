@@ -106,11 +106,17 @@ char *crashreport_build(const game_session *s, const char *player, const char *t
     sb_addf(&b, "Joueur          : %s\n", player && *player ? player : "?");
     sb_addf(&b, "Pack            : %s (%s)%s\n", s->pack_name, s->pack_slug, s->local ? " — pack solo" : "");
     if (!s->local) sb_addf(&b, "Révision        : %d\n", s->pack_revision);
-    sb_addf(&b, "Minecraft       : %s\n", s->mc);
-    sb_addf(&b, "Loader          : %s\n", s->loader[0] ? s->loader : "vanilla");
-    sb_addf(&b, "Mods            : %d\n", s->mods);
-    sb_addf(&b, "Java            : %s\n", s->java);
-    sb_addf(&b, "Mémoire         : %d Mo\n", s->ram_mb);
+    if (s->external) {
+        sb_addf(&b, "Type            : jeu externe\n");
+        sb_addf(&b, "Version du jeu  : %s\n", s->mc[0] ? s->mc : "?");
+        sb_addf(&b, "Programme       : %s\n", s->java);
+    } else {
+        sb_addf(&b, "Minecraft       : %s\n", s->mc);
+        sb_addf(&b, "Loader          : %s\n", s->loader[0] ? s->loader : "vanilla");
+        sb_addf(&b, "Mods            : %d\n", s->mods);
+        sb_addf(&b, "Java            : %s\n", s->java);
+        sb_addf(&b, "Mémoire         : %d Mo\n", s->ram_mb);
+    }
     sb_addf(&b, "Code de sortie  : %d\n", s->exit_code);
     sb_addf(&b, "Durée de jeu    : %lldm%02llds\n", dur / 60, dur % 60);
     char sum[600];
@@ -265,6 +271,12 @@ int crashreport_send(const game_session *s, const char *player, const char *summ
     F[2].k = "Loader", F[2].v = s->loader[0] ? s->loader : "vanilla";
     F[3].k = "Pack", F[3].v = rev;
     F[4].k = "Mods", F[4].v = mods;
+    if (s->external) { /* jeu externe : version du jeu, programme lancé */
+        F[1].k = "Version du jeu", F[1].v = s->mc;
+        F[2].k = "Programme", F[2].v = s->java;
+        F[3].k = "Jeu", F[3].v = rev;
+        F[4].k = "Type", F[4].v = "jeu externe";
+    }
     F[5].k = "Système · launcher", F[5].v = os;
     for (int i = 0; i < 6; i++) {
         cJSON *f = cJSON_CreateObject();

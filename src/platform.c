@@ -180,30 +180,68 @@ int run_process(char *const argv[], const char *cwd) {
 
 int run_process_log(char *const argv[], const char *cwd, const char *log_path) {
     if (!log_path) return run_process(argv, cwd);
-    mkdirs_parent(log_path);
+    return run_process_env(argv, cwd, log_path, NULL);
+}
+
+/* nom de la variable « NOM=valeur » remplacé par une des variables ajoutées ? */
+static int env_overridden(const char *entry, const char *const *env) {
+    const char *eq = strchr(entry, '=');
+    size_t n = eq ? (size_t)(eq - entry) : strlen(entry);
+    for (const char *const *e = env; e && *e; e++) {
 #ifdef _WIN32
-    SECURITY_ATTRIBUTES sa = {sizeof sa, NULL, TRUE}; /* poignée héritée par le jeu */
-    HANDLE out = CreateFileA(log_path, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, &sa, CREATE_ALWAYS,
-                             FILE_ATTRIBUTE_NORMAL, NULL);
-    if (out == INVALID_HANDLE_VALUE) return run_process(argv, cwd);
+        if (_strnicmp(*e, entry, n) == 0 && (*e)[n] == '=') return 1;
+#else
+        if (strncmp(*e, entry, n) == 0 && (*e)[n] == '=') return 1;
+#endif
+    }
+    return 0;
+}
+
+#ifndef _WIN32
+extern char **environ;
+#endif
+
+int run_process_env(char *const argv[], const char *cwd, const char *log_path, const char *const *env) {
+    if (log_path) mkdirs_parent(log_path);
+#ifdef _WIN32
+    HANDLE out = INVALID_HANDLE_VALUE;
+    if (log_path) {
+        SECURITY_ATTRIBUTES sa = {sizeof sa, NULL, TRUE}; /* poignée héritée par le jeu */
+        out = CreateFileA(log_path, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, &sa, CREATE_ALWAYS,
+                          FILE_ATTRIBUTE_NORMAL, NULL);
+    }
     sbuf cmd;
     sb_init(&cmd);
     for (int i = 0; argv[i]; i++) {
         if (i) sb_add(&cmd, " ");
         append_quoted(&cmd, argv[i]);
     }
+    /* bloc d'environnement : celui du launcher (sauf les variables remplacées), puis les ajouts ; « \0\0 » à la fin */
+    sbuf envb;
+    sb_init(&envb);
+    if (env && *env) {
+        LPCH cur = GetEnvironmentStringsA();
+        for (LPCH e = cur; e && *e; e += strlen(e) + 1)
+            if (!env_overridden(e, env)) sb_addn(&envb, e, strlen(e) + 1);
+        if (cur) FreeEnvironmentStringsA(cur);
+        for (const char *const *e = env; *e; e++) sb_addn(&envb, *e, strlen(*e) + 1);
+        sb_addn(&envb, "\0", 1);
+    }
     STARTUPINFOA si;
     PROCESS_INFORMATION pi;
     memset(&si, 0, sizeof si);
     si.cb = sizeof si;
-    si.dwFlags = STARTF_USESTDHANDLES;
-    si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
-    si.hStdOutput = out;
-    si.hStdError = out;
+    if (out != INVALID_HANDLE_VALUE) {
+        si.dwFlags = STARTF_USESTDHANDLES;
+        si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+        si.hStdOutput = out;
+        si.hStdError = out;
+    }
     memset(&pi, 0, sizeof pi);
-    BOOL ok = CreateProcessA(NULL, cmd.s, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, cwd, &si, &pi);
+    BOOL ok = CreateProcessA(NULL, cmd.s, NULL, NULL, out != INVALID_HANDLE_VALUE, CREATE_NO_WINDOW, envb.s, cwd, &si, &pi);
     sb_free(&cmd);
-    CloseHandle(out);
+    sb_free(&envb);
+    if (out != INVALID_HANDLE_VALUE) CloseHandle(out);
     if (!ok) return -1;
     WaitForSingleObject(pi.hProcess, INFINITE);
     DWORD code = 0;
@@ -212,29 +250,60 @@ int run_process_log(char *const argv[], const char *cwd, const char *log_path) {
     CloseHandle(pi.hProcess);
     return (int)code;
 #else
-    FILE *f = fopen(log_path, "w");
-    if (!f) return run_process(argv, cwd);
+    FILE *f = log_path ? fopen(log_path, "w") : NULL;
+    /* environnement préparé avant fork : rien à allouer dans le processus enfant */
+    strvec envv = {0};
+    if (env && *env) {
+        for (char **e = environ; e && *e; e++)
+            if (!env_overridden(*e, env)) sv_push(&envv, *e);
+        for (const char *const *e = env; *e; e++) sv_push(&envv, *e);
+    }
     fflush(stdout);
     fflush(stderr);
     pid_t pid = fork();
     if (pid < 0) {
-        fclose(f);
+        if (f) fclose(f);
+        sv_free(&envv);
         return -1;
     }
     if (pid == 0) {
-        dup2(fileno(f), 1);
-        dup2(fileno(f), 2);
+        if (f) {
+            dup2(fileno(f), 1);
+            dup2(fileno(f), 2);
+        }
         if (cwd && chdir(cwd) != 0) _exit(127);
+        if (envv.v) environ = envv.v;
         execvp(argv[0], argv);
         _exit(127);
     }
-    fclose(f);
+    if (f) fclose(f);
+    sv_free(&envv);
     int status;
     while (waitpid(pid, &status, 0) < 0) {
         if (errno != EINTR) return -1;
     }
     return WIFEXITED(status) ? WEXITSTATUS(status) : WIFSIGNALED(status) ? 128 + WTERMSIG(status) : -1;
 #endif
+}
+
+#ifdef _WIN32
+BOOLEAN NTAPI SystemFunction036(PVOID buffer, ULONG len); /* RtlGenRandom (advapi32) */
+#endif
+
+void random_bytes(void *buf, size_t n) {
+    unsigned char *b = buf;
+    size_t got = 0;
+#ifdef _WIN32
+    if (SystemFunction036(buf, (ULONG)n)) got = n;
+#else
+    FILE *f = fopen("/dev/urandom", "rb");
+    if (f) {
+        got = fread(buf, 1, n, f);
+        fclose(f);
+    }
+#endif
+    /* repli (ne devrait pas arriver) : horloges mélangées */
+    for (size_t i = got; i < n; i++) b[i] = (unsigned char)((mono_ms() * 2654435761u) >> (i % 24)) ^ (unsigned char)rand() ^ (unsigned char)time(NULL);
 }
 
 /* Chemin de l'exécutable en cours (séparateurs « / »), à libérer ; NULL si inconnu */
@@ -395,6 +464,7 @@ int sys_pick_multi(int kind, const char *prompt, strvec *out) {
     ofn.lpstrTitle = prompt;
     ofn.lpstrFilter = kind == PICK_JAR     ? "Mods (*.jar)\0*.jar\0"
                       : kind == PICK_AUDIO ? "Musique (*.ogg;*.mp3;*.wav)\0*.ogg;*.mp3;*.wav\0"
+                      : kind == PICK_ZIP   ? "Archives (*.zip)\0*.zip\0"
                                            : "Images (*.png;*.jpg;*.jpeg)\0*.png;*.jpg;*.jpeg\0";
     ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_ALLOWMULTISELECT | OFN_EXPLORER;
     int n = 0;
@@ -469,6 +539,7 @@ char *sys_pick(int kind, const char *prompt) {
         ofn.lpstrTitle = prompt;
         ofn.lpstrFilter = kind == PICK_JAR     ? "Mods (*.jar)\0*.jar\0"
                           : kind == PICK_AUDIO ? "Musique (*.ogg;*.mp3;*.wav)\0*.ogg;*.mp3;*.wav\0"
+                          : kind == PICK_ZIP   ? "Archives (*.zip)\0*.zip\0"
                                                : "Images (*.png;*.jpg;*.jpeg)\0*.png;*.jpg;*.jpeg\0";
         ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
         if (!GetOpenFileNameA(&ofn)) return NULL;
@@ -488,6 +559,10 @@ char *sys_pick(int kind, const char *prompt) {
         cmd = xasprintf("osascript -e 'POSIX path of (choose file with prompt \"%s\" of type {\"ogg\", \"mp3\", \"wav\", "
                         "\"public.audio\"})' 2>/dev/null",
                         title);
+    else if (kind == PICK_ZIP)
+        cmd = xasprintf("osascript -e 'POSIX path of (choose file with prompt \"%s\" of type {\"zip\", \"public.zip-archive\"})' "
+                        "2>/dev/null",
+                        title);
     else
         cmd = xasprintf("osascript -e 'POSIX path of (choose file of type {\"png\", \"jpg\", \"jpeg\", \"public.png\", \"public.jpeg\"} "
                         "with prompt \"%s\")' 2>/dev/null",
@@ -500,6 +575,7 @@ char *sys_pick(int kind, const char *prompt) {
     const char *zf = kind == PICK_FOLDER  ? "--directory"
                      : kind == PICK_JAR   ? "--file-filter='*.jar'"
                      : kind == PICK_AUDIO ? "--file-filter='*.ogg *.mp3 *.wav'"
+                     : kind == PICK_ZIP   ? "--file-filter='*.zip'"
                                           : "--file-filter='*.png *.jpg *.jpeg'";
     int missing;
     cmd = xasprintf("zenity --file-selection --title=\"%s\" %s 2>/dev/null", title, zf);
@@ -509,7 +585,7 @@ char *sys_pick(int kind, const char *prompt) {
     if (kind == PICK_FOLDER) cmd = xasprintf("kdialog --title \"%s\" --getexistingdirectory . 2>/dev/null", title);
     else
         cmd = xasprintf("kdialog --title \"%s\" --getopenfilename . '%s' 2>/dev/null", title,
-                        kind == PICK_JAR ? "*.jar" : kind == PICK_AUDIO ? "*.ogg *.mp3 *.wav" : "*.png *.jpg *.jpeg");
+                        kind == PICK_JAR ? "*.jar" : kind == PICK_AUDIO ? "*.ogg *.mp3 *.wav" : kind == PICK_ZIP ? "*.zip" : "*.png *.jpg *.jpeg");
     r = read_command(cmd, NULL);
     free(cmd);
     return r;

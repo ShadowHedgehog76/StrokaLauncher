@@ -87,7 +87,7 @@ jamais la clé `service_role` / `sb_secret_…`). Le schéma de la base est dans
   centre (titre, description, cartes Mods / Mémoire / Joueurs), et en bas la bulle **Bibliothèque**, la
   barre d'infos (loader, versions, état, ou progression) et le bouton **Jouer ▾** (le menu ▾ : Mods,
   Réglages, Dossier, Modifier le pack, Joueurs en ligne, Importer). La Bibliothèque montre tous les packs
-  (recherche, filtres Tous / En ligne / Solo). Boutique, actus et amis : affichés barrés, pour plus tard.
+  (recherche, filtres Tous / Minecraft / Jeux / Solo). Boutique, actus et amis : affichés barrés, pour plus tard.
 - **Packs solo** : page d'édition façon admin (**+** du rail, ou « Modifier le pack » du menu ▾) — onglet
   *Général* (nom, description, icône, loader et versions, fond animé avec aperçus) et onglet *Mods*
   (recherche Modrinth filtrée sur la version du pack, `.jar`, liste filtrable avec icônes). Enregistrés sur
@@ -141,6 +141,25 @@ jamais la clé `service_role` / `sb_secret_…`). Le schéma de la base est dans
 - Mods : affichés en grille avec leur vrai nom et leur icône (Modrinth, ou métadonnées du .jar).
 - Serveur : ajouté à la liste multijoueur, connexion directe au lancement (désactivable), nombre
   de joueurs en ligne affiché sur l'accueil.
+- **Jeux externes** (Godot, Unity, n'importe quel exécutable) : publiés depuis Stroka Admin comme un pack,
+  avec un dossier de fichiers par système (Windows, macOS, Linux) et le programme à lancer. Ils s'affichent
+  dans le rail avec une manette ; **Jouer** les installe dans `games/<identifiant>/`, les met à jour (seuls les
+  fichiers modifiés) et les lance, sans compte Microsoft. Cartes Taille / Version / Disponible sur, filtre
+  « Jeux » de la Bibliothèque, menu ▾ : Dossier du jeu, Réparer le jeu (relit chaque fichier), Désinstaller.
+  Un jeu sans fichiers pour le système du joueur est marqué **Indisponible**. Logs en direct et fenêtre de
+  plantage comme pour Minecraft. Les anciens launchers ne voient pas les jeux externes.
+- **API locale pour les jeux et les mods** (`docs/API.md`) : le launcher passe à chaque jeu lancé (jeux
+  externes et Minecraft) l'adresse d'une petite API HTTP sur `127.0.0.1` et un jeton propre à la partie. Le jeu
+  y lit le joueur, son skin, ses mises à jour, garde des données, affiche un statut sous « <jeu> est lancé »
+  et des notifications dans le launcher, et reçoit des événements. Kits : Godot 4 (`sdk/godot/`) et Java pour
+  les mods (`sdk/minecraft/`). `stroka-cli api` démarre l'API seule pour développer.
+- **Arrière-plan** : fermer la fenêtre la range dans la barre des menus (macOS) ou la zone de notification
+  (Windows, Linux) ; le launcher reste ouvert pour les jeux (API) et les mises à jour, sans rien dessiner ni
+  jouer de musique. Un clic sur l'icône : **Ouvrir Stroka** / **Fermer Stroka**. Sur macOS, l'icône du Dock
+  disparaît tant que la fenêtre est rangée, et Cmd+Q quitte. Relancer le launcher rouvre celui qui tourne (une
+  seule copie à la fois). `StrokaLauncher --hidden` démarre directement rangé. Linux : icône par AppIndicator
+  (`libayatana-appindicator3` ou `libappindicator3`, chargée si présente ; sous GNOME, l'extension
+  « AppIndicator » est nécessaire) — sans elle, fermer la fenêtre quitte le launcher.
 
 
 ## Fichiers
@@ -154,6 +173,9 @@ jamais la clé `service_role` / `sb_secret_…`). Le schéma de la base est dans
 | `…/config.json`, `…/packs_cache.json` | réglages, liste des packs pour le mode hors ligne |
 | `…/user_mods.json`, `…/user-mods/` | mods ajoutés par le joueur (liste, `.jar` importés) |
 | `…/local_packs.json` | packs solo créés par le joueur |
+| `…/games/<jeu>/` | jeux externes installés |
+| `…/api.json` | adresse et jeton développeur de l'API locale (launcher ouvert) |
+| `…/api-storage/<jeu>.json` | données gardées pour les jeux par l'API (`/v1/storage`) |
 
 `STROKA_HOME` change le dossier de données. Pour le développement : `STROKA_PACKS_FILE=packs.json`
 (packs lus depuis un fichier au format Supabase), `STROKA_PAGE=…`, `STROKA_SCREENSHOT=capture.png`
@@ -168,6 +190,10 @@ pré-remplie dans « Mes mods », pour les captures), `STROKA_PAGE=import|solo|s
 | Fichier | Rôle |
 | --- | --- |
 | `gui/app.c` | interface du launcher |
+| `gui/tray.c`, `gui/tray_macos.m` | icône de la zone de notification (Windows, Linux) et de la barre des menus (macOS) |
+| `src/api.c` | API locale pour les jeux et les mods (HTTP sur 127.0.0.1, jetons par partie, stockage, événements) |
+| `src/extgame.c` | jeux externes : installation par système, programme à lancer, lancement |
+| `sdk/godot/`, `sdk/minecraft/` | kits de l'API pour Godot 4 et Java (mods Minecraft) |
 | `gui/brand.c` | visuels de la marque rendus en PNG (logo, bannière, boutons, titre) |
 | `gui/ui.c`, `gui/draw.c`, `gui/scene.c` | boîte à outils d'interface partagée, dessin, fond animé |
 | `src/game.c` | installation vanilla + loaders, arguments, lancement, suivi de la partie (sortie, plantage) |

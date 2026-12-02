@@ -4,9 +4,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include "http.h"
+#include "p2p.h"
 #include "report.h"
 #include "util.h"
 
@@ -43,10 +45,83 @@ int pack_installed_revision(const char *instance_dir) {
     return rev;
 }
 
-int pack_sync(const pack *p, const char *instance_dir) {
-    report_status("Synchronisation du pack %s…", p->name);
+/* « taille:date » d'un fichier (vérification rapide), "" s'il n'existe pas */
+static void file_stamp(const char *path, char *out, size_t n) {
+    struct stat st;
+    if (stat(path, &st) != 0) {
+        out[0] = '\0';
+        return;
+    }
+    snprintf(out, n, "%lld:%lld", (long long)st.st_size, (long long)st.st_mtime);
+}
+
+static char *part_path(const char *instance_dir, const pack_part *pt) {
+    return xasprintf("%s/.stroka/parts/%s", instance_dir, pt->sha1);
+}
+
+/* Recolle les morceaux (déjà téléchargés et vérifiés) dans dest, en vérifiant l'empreinte du fichier entier */
+static int assemble_parts(const pack_file *f, const char *instance_dir, const char *dest) {
+    char *tmp = xasprintf("%s.part", dest);
+    mkdirs_parent(dest);
+    FILE *out = fopen(tmp, "wb");
+    if (!out) {
+        set_error("impossible d'écrire %s", dest);
+        free(tmp);
+        return -1;
+    }
+    sha1_ctx c;
+    sha1_init(&c);
+    char *buf = malloc(1 << 20);
+    int ok = 1;
+    for (int i = 0; ok && i < f->nparts; i++) {
+        char *pp = part_path(instance_dir, &f->parts[i]);
+        FILE *in = fopen(pp, "rb");
+        free(pp);
+        if (!in) {
+            ok = 0;
+            break;
+        }
+        size_t got;
+        while ((got = fread(buf, 1, 1 << 20, in)) > 0) {
+            sha1_update(&c, buf, got);
+            if (fwrite(buf, 1, got, out) != got) {
+                ok = 0;
+                break;
+            }
+        }
+        fclose(in);
+    }
+    free(buf);
+    if (fclose(out) != 0) ok = 0;
+    char got_sha[41];
+    sha1_final_hex(&c, got_sha);
+    if (ok && f->sha1[0] && strcmp(got_sha, f->sha1) != 0) {
+        set_error("fichier corrompu après assemblage (SHA1 invalide) : %s", f->path);
+        ok = 0;
+    }
+    if (ok && move_file(tmp, dest) != 0) {
+        set_error("impossible d'écrire %s", dest);
+        ok = 0;
+    }
+    if (!ok) unlink(tmp);
+    free(tmp);
+    /* morceaux supprimés dans tous les cas (un morceau corrompu sera retéléchargé) */
+    for (int i = 0; i < f->nparts; i++) {
+        char *pp = part_path(instance_dir, &f->parts[i]);
+        unlink(pp);
+        free(pp);
+    }
+    if (ok && f->sha1[0]) p2p_index_add(f->sha1, f->size, dest); /* proposé aux autres launchers du réseau */
+    return ok ? 0 : -1;
+}
+
+int pack_sync(const pack *p, const char *instance_dir) { return pack_sync_ex(p, instance_dir, 0); }
+
+int pack_sync_ex(const pack *p, const char *instance_dir, int quick) {
+    report_status("Synchronisation de %s…", p->name);
     cJSON *state = load_state(instance_dir);
     cJSON *prev = cJSON_GetObjectItem(state, "files");
+    const cJSON *stamps = cJSON_GetObjectItem(state, "stamps");
 
     /* 1. Fichiers retirés du pack depuis la dernière fois */
     const cJSON *e;
@@ -59,9 +134,10 @@ int pack_sync(const pack *p, const char *instance_dir) {
 
     /* 2. Fichiers à installer ou mettre à jour */
     dl_list dl = {0};
+    int *split = calloc((size_t)(p->nfiles ? p->nfiles : 1), sizeof(int)); /* fichiers découpés à recoller */
     for (int i = 0; i < p->nfiles; i++) {
         const pack_file *f = &p->files[i];
-        if (!path_is_safe(f->path) || !f->url[0]) continue;
+        if (!path_is_safe(f->path) || (!f->url[0] && !f->nparts)) continue;
         char *full = path_join(instance_dir, f->path);
         const char *installed = cJSON_GetStringValue(cJSON_GetObjectItem(prev, f->path));
         int need;
@@ -71,26 +147,60 @@ int pack_sync(const pack *p, const char *instance_dir) {
             /* écrase uniquement si l'admin a changé ce fichier */
             need = !installed || strcmp(installed, f->sha1) != 0;
         } else {
-            char sha[41];
-            need = file_size(full) != f->size || sha1_file(full, sha) != 0 || strcmp(sha, f->sha1) != 0;
+            char stamp[64];
+            const char *known = cJSON_GetStringValue(cJSON_GetObjectItem(stamps, f->path));
+            file_stamp(full, stamp, sizeof stamp);
+            if (quick && installed && strcmp(installed, f->sha1) == 0 && known && strcmp(known, stamp) == 0) {
+                need = 0; /* vérifié la dernière fois et pas touché depuis */
+            } else {
+                char sha[41];
+                need = file_size(full) != f->size || sha1_file(full, sha) != 0 || strcmp(sha, f->sha1) != 0;
+            }
         }
         if (need) {
             unlink(full);
-            dl_add(&dl, f->url, full, f->sha1, f->size, 0);
+            if (f->nparts) {
+                for (int k = 0; k < f->nparts; k++) {
+                    char *pp = part_path(instance_dir, &f->parts[k]);
+                    dl_add(&dl, f->parts[k].url, pp, f->parts[k].sha1, f->parts[k].size, 0);
+                    free(pp);
+                }
+                split[i] = 1;
+            } else {
+                dl_add(&dl, f->url, full, f->sha1, f->size, 0);
+            }
         }
         free(full);
     }
-    int rc = dl_run(&dl, "Fichiers du pack");
+    int rc = dl_run(&dl, pack_is_game(p) ? "Fichiers du jeu" : "Fichiers du pack");
     dl_free(&dl);
+    for (int i = 0; rc == 0 && i < p->nfiles; i++) {
+        if (!split[i]) continue;
+        char *full = path_join(instance_dir, p->files[i].path);
+        report_status("Assemblage de %s…", strrchr(p->files[i].path, '/') ? strrchr(p->files[i].path, '/') + 1 : p->files[i].path);
+        rc = assemble_parts(&p->files[i], instance_dir, full);
+        free(full);
+    }
+    free(split);
     if (rc != 0) {
         cJSON_Delete(state);
         return -1;
     }
 
-    /* 3. Nouvel état */
+    /* 3. Nouvel état (empreintes, et « taille:date » de chaque fichier vérifié pour la vérification rapide) */
     cJSON_DeleteItemFromObject(state, "files");
+    cJSON_DeleteItemFromObject(state, "stamps");
     cJSON *files = cJSON_AddObjectToObject(state, "files");
-    for (int i = 0; i < p->nfiles; i++) cJSON_AddStringToObject(files, p->files[i].path, p->files[i].sha1);
+    cJSON *nst = cJSON_AddObjectToObject(state, "stamps");
+    for (int i = 0; i < p->nfiles; i++) {
+        cJSON_AddStringToObject(files, p->files[i].path, p->files[i].sha1);
+        if (strcmp(p->files[i].kind, "config") == 0) continue;
+        char *full = path_join(instance_dir, p->files[i].path);
+        char stamp[64];
+        file_stamp(full, stamp, sizeof stamp);
+        if (stamp[0]) cJSON_AddStringToObject(nst, p->files[i].path, stamp);
+        free(full);
+    }
     cJSON_DeleteItemFromObject(state, "revision");
     cJSON_AddNumberToObject(state, "revision", p->revision);
     char *out = cJSON_Print(state);

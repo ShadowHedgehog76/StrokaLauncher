@@ -326,6 +326,20 @@ void icon_download(Vector2 c, float s, Color col) {
     DrawLineEx((Vector2){c.x - s * 0.38f, c.y + s * 0.4f}, (Vector2){c.x + s * 0.38f, c.y + s * 0.4f}, w, col);
 }
 
+/* Manette (jeux externes) : corps arrondi, poignées, croix à gauche, deux boutons à droite */
+void icon_gamepad(Vector2 c, float s, Color col) {
+    float w = s * 0.92f, h = s * 0.5f;
+    rrect((Rectangle){c.x - w / 2, c.y - h / 2, w, h}, h * 0.48f, col);
+    DrawCircleV((Vector2){c.x - w * 0.3f, c.y + h * 0.3f}, h * 0.4f, col);
+    DrawCircleV((Vector2){c.x + w * 0.3f, c.y + h * 0.3f}, h * 0.4f, col);
+    Color hole = {14, 13, 22, col.a};
+    float k = s * 0.07f + 0.5f, dx = c.x - w * 0.24f;
+    DrawRectangleRec((Rectangle){dx - s * 0.13f, c.y - k / 2, s * 0.26f, k}, hole);
+    DrawRectangleRec((Rectangle){dx - k / 2, c.y - s * 0.13f, k, s * 0.26f}, hole);
+    DrawCircleV((Vector2){c.x + w * 0.19f, c.y + s * 0.04f}, s * 0.055f + 0.4f, hole);
+    DrawCircleV((Vector2){c.x + w * 0.31f, c.y - s * 0.07f}, s * 0.055f + 0.4f, hole);
+}
+
 void spinner(Vector2 c, float r, float t, Color col) {
     float a = fmodf(t * 360.0f, 360.0f);
     DrawRing(c, r - 2.5f, r, 0, 360, 48, with_alpha(col, 0.18f));

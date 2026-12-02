@@ -11,6 +11,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "api.h"
 #include "auth.h"
 #include "brand.h"
 #include "config.h"
@@ -34,12 +35,24 @@
 #include "skin.h"
 #include "supabase.h"
 #include "sync.h"
+#include "tray.h"
 #include "usermods.h"
 #include "updater.h"
 #include "ui.h"
 #include "util.h"
 #include "versions.h"
 #include "webp/decode.h"
+
+/* GLFW (dans libraylib) : remettre à zéro une demande de fermeture transformée en « ranger dans la zone de notification » */
+typedef struct GLFWwindow GLFWwindow;
+GLFWwindow *glfwGetCurrentContext(void);
+void glfwSetWindowShouldClose(GLFWwindow *window, int value);
+
+/* Fenêtre rangée dans la barre des menus / zone de notification : le launcher continue en arrière-plan (API locale
+ * des jeux, mises à jour des packs) sans rien dessiner. g_tray : icône en place (sinon fermer quitte vraiment). */
+static volatile int g_hidden;
+static int g_tray;
+static int relaunch(int (*fn)(void));
 
 #define WIN_W 1180
 #define WIN_H 700
@@ -108,6 +121,7 @@ static struct {
     mod_meta *meta_res;
     int meta_n, meta_gen, meta_ready;
     int task_no_launch; /* la tâche en cours est une simple mise à jour */
+    int task_repair;    /* la tâche en cours vérifie tous les fichiers d'un jeu externe */
     int ping_now;       /* interroger les serveurs tout de suite (fenêtre des joueurs ouverte) */
     mig_result mig_res; /* résultat du dernier import */
     char music_path[1024], music_url[1024]; /* musique téléchargée (fichier, adresse) */
@@ -204,6 +218,7 @@ static struct {
     float switch_t; /* temps écoulé depuis le changement (avancé image par image : un blocage ne saute pas l'animation) */
     /* nouvelle interface : panneau Bibliothèque, menus (1 : Jouer ▾, 2 : + du rail) */
     int lib_open, lib_filter, menu_open;
+    float game_uninst_t; /* premier clic sur « Désinstaller » d'un jeu externe (confirmation valable 4 s) */
     char lib_query[64];
     float lib_scroll, rail_scroll;
 } U;
@@ -277,6 +292,7 @@ static void publish_account(void) {
     snprintf(S.name, sizeof S.name, "%s", g_acc.name ? g_acc.name : "");
     snprintf(S.uuid, sizeof S.uuid, "%s", g_acc.uuid ? g_acc.uuid : "");
     UNLOCK();
+    api_set_player(g_acc.name, g_acc.uuid); /* jeux et mods (API locale) */
 }
 
 static void *skin_thread(void *arg) {
@@ -284,6 +300,7 @@ static void *skin_thread(void *arg) {
     size_t len = 0;
     unsigned char *data = skin_fetch(uuid, &len);
     free(uuid);
+    if (data) api_set_skin(data, len);
     LOCK();
     free(S.skin);
     S.skin = data;
@@ -316,11 +333,19 @@ typedef struct {
 
 static void *play_thread(void *arg) {
     play_job *job = arg;
-    report_status("Vérification de la session…");
-    int rc = auth_ensure_valid(&g_acc);
-    if (rc == 0) {
-        publish_account();
-        rc = game_launch(&g_acc, &job->p, &job->opts);
+    int rc;
+    if (pack_is_game(&job->p)) {
+        /* jeu externe : compte facultatif (le jeu voit le joueur par l'API s'il est connecté) */
+        int logged = g_acc.name != NULL;
+        if (logged && auth_ensure_valid(&g_acc) == 0) publish_account();
+        rc = game_launch(logged ? &g_acc : NULL, &job->p, &job->opts);
+    } else {
+        report_status("Vérification de la session…");
+        rc = auth_ensure_valid(&g_acc);
+        if (rc == 0) {
+            publish_account();
+            rc = game_launch(&g_acc, &job->p, &job->opts);
+        }
     }
     pack_free(&job->p);
     free(job);
@@ -419,6 +444,10 @@ static void *ping_thread(void *arg) {
     (void)arg;
     static char targets[MAX_PACKS][2][256];
     for (;;) {
+        if (g_hidden) { /* fenêtre rangée : personne ne regarde, pas de ping (repris dès qu'elle revient) */
+            sleep_ms(1000);
+            continue;
+        }
         LOCK();
         int n = S.nping_targets;
         memcpy(targets, S.ping_targets, sizeof targets);
@@ -450,7 +479,7 @@ static void *ping_thread(void *arg) {
     return NULL;
 }
 
-static int start_task(task_t task, int no_launch) {
+static int start_task_ex(task_t task, int no_launch, int repair) {
     LOCK();
     if (S.task != TASK_IDLE) {
         UNLOCK();
@@ -470,13 +499,17 @@ static int start_task(task_t task, int no_launch) {
         job->opts.ram_mb = U.cfg.ram_mb;
         job->opts.join_server = U.cfg.join_server;
         job->opts.no_launch = no_launch;
+        job->opts.repair = repair;
         LOCK();
         S.task_no_launch = no_launch;
+        S.task_repair = repair;
         UNLOCK();
         spawn(play_thread, job);
     }
     return 0;
 }
+
+static int start_task(task_t task, int no_launch) { return start_task_ex(task, no_launch, 0); }
 
 /* Import d'une ancienne installation dans le pack affiché */
 static int start_import(const mig_source *src, int what) {
@@ -530,6 +563,7 @@ static void select_pack(int i) {
     U.sel = i;
     snprintf(U.cfg.selected_pack, sizeof U.cfg.selected_pack, "%s", U.packs.v[i].slug);
     settings_save(&U.cfg);
+    api_set_selected(U.packs.v[i].slug);
     scan_mods();
 }
 
@@ -607,7 +641,9 @@ static int same_pack(const pack *a, const pack *b) {
            same_str(a->loader_version, b->loader_version) && same_str(a->server_address, b->server_address) &&
            same_str(a->logo_url, b->logo_url) && same_str(a->banner_url, b->banner_url) && a->revision == b->revision &&
            a->nfiles == b->nfiles && same_str(a->theme, b->theme) && a->local == b->local &&
-           same_str(a->access_key, b->access_key);
+           same_str(a->access_key, b->access_key) && same_str(a->kind, b->kind) && same_str(a->game_version, b->game_version) &&
+           same_str(a->game_exec[GAME_WINDOWS], b->game_exec[GAME_WINDOWS]) && same_str(a->game_exec[GAME_MACOS], b->game_exec[GAME_MACOS]) &&
+           same_str(a->game_exec[GAME_LINUX], b->game_exec[GAME_LINUX]);
 }
 
 static int find_slug(const pack_list *l, const char *slug) {
@@ -947,6 +983,26 @@ static void refresh_installed(void) {
         U.installed_rev[i] = pack_installed_revision(inst);
         free(inst);
     }
+    /* API locale : liste des packs et jeux, révisions installées, pack affiché */
+    api_set_packs(&U.packs);
+    const pack *cur = current_pack();
+    api_set_selected(cur ? cur->slug : "");
+}
+
+/* Jeu externe disponible sur ce système (fichiers publiés pour lui) ? Toujours vrai pour un pack Minecraft. */
+static int game_available(const pack *p) {
+    if (!pack_is_game(p)) return 1;
+    int n = 0;
+    pack_game_size(p, game_os_current(), &n);
+    return n > 0;
+}
+
+static void format_bytes(long long b, char *out, size_t n) {
+    if (b >= 1024LL * 1024 * 1024) snprintf(out, n, "%.1f Go", b / (1024.0 * 1024 * 1024));
+    else if (b >= 1024 * 1024) snprintf(out, n, "%.0f Mo", b / (1024.0 * 1024));
+    else snprintf(out, n, "%lld Ko", b / 1024);
+    for (char *c = out; *c; c++)
+        if (*c == '.') *c = ','; /* 1,2 Go */
 }
 
 /* Une mise à jour est disponible : le pack est installé mais dans une autre révision */
@@ -1348,6 +1404,10 @@ static void draw_sidebar(void) {
             DrawCircleV(b, 10, (Color){18, 16, 30, 255});
             DrawCircleV(b, 7.5f, (Color){120, 170, 255, 255});
             icon_key_fn(b, 11, WHITE);
+        } else if (pack_is_game(&U.packs.v[i])) {
+            DrawCircleV(b, 10, (Color){18, 16, 30, 255});
+            DrawCircleV(b, 7.5f, C_ACCENT2);
+            icon_gamepad(b, 11, WHITE);
         }
         if (hot) {
             tip.pack = i;
@@ -1391,6 +1451,9 @@ static void draw_sidebar(void) {
         server_status st;
         pack_loader_label(p, lbl, sizeof lbl);
         if (has_update(last.pack)) snprintf(sub, sizeof sub, "Mise à jour disponible"), sc = C_ACCENT;
+        else if (pack_is_game(p) && !game_available(p))
+            snprintf(sub, sizeof sub, "Indisponible sur %s", GAME_OS_LABELS[game_os_current()]), sc = C_DIM;
+        else if (pack_is_game(p)) snprintf(sub, sizeof sub, "Jeu%s%s", p->game_version[0] ? "  ·  v" : "", p->game_version);
         else if (p->server_address[0] && get_ping(p->slug, &st) && st.online)
             snprintf(sub, sizeof sub, "%d joueur%s en ligne", st.players, st.players > 1 ? "s" : ""), sc = C_OK;
         else if (p->local) snprintf(sub, sizeof sub, "Pack solo  ·  %s %s", lbl, p->mc_version);
@@ -1409,6 +1472,7 @@ typedef struct {
     char dev_uri[128], dev_code[32];
     int game_running;
     int no_launch; /* tâche en cours : mise à jour seule */
+    int repair;    /* tâche en cours : vérification de tous les fichiers d'un jeu externe */
     char name[64];
 } snapshot;
 
@@ -1419,6 +1483,8 @@ static void card_icon_mods(Vector2 c) {
     icon_cube(c, 24, with_alpha(C_ACCENT_HI, card_alpha), with_alpha(C_ACCENT, card_alpha), with_alpha(C_ACCENT2, card_alpha));
 }
 static void card_icon_ram(Vector2 c) { icon_chip(c, 24, with_alpha(C_ACCENT, card_alpha)); }
+static void card_icon_size(Vector2 c) { icon_download(c, 24, with_alpha(C_ACCENT, card_alpha)); }
+static void card_icon_game(Vector2 c) { icon_gamepad(c, 26, with_alpha(C_ACCENT, card_alpha)); }
 static void card_icon_server(Vector2 c) {
     for (int i = 0; i < 3; i++) {
         rrect((Rectangle){c.x - 11, c.y - 11 + i * 8, 22, 6}, 2, with_alpha(C_ACCENT, card_alpha));
@@ -1532,10 +1598,14 @@ static void draw_pack_view(int idx, float oy, int interactive, const float dy[EL
         float a = al[EL_TITLE], yy = y0 + dy[EL_TITLE];
         char over[96], lbl[64];
         pack_loader_label(p, lbl, sizeof lbl);
-        snprintf(over, sizeof over, "%s  ·  %s", lbl, p->mc_version);
-        for (char *c = over; *c; c++)
-            if (*c >= 'a' && *c <= 'z') *c -= 32;
-        const char *badge = has_update(idx) ? "Mise à jour" : p->local ? "Pack solo" : p->access_key[0] ? "Privé" : NULL;
+        if (pack_is_game(p)) {
+            snprintf(over, sizeof over, "JEU%s%s", p->game_version[0] ? "  ·  v" : "", p->game_version);
+        } else {
+            snprintf(over, sizeof over, "%s  ·  %s", lbl, p->mc_version);
+            for (char *c = over; *c; c++)
+                if (*c >= 'a' && *c <= 'z') *c -= 32;
+        }
+        const char *badge = has_update(idx) ? "Mise à jour" : !game_available(p) ? "Indisponible" : p->local ? "Pack solo" : p->access_key[0] ? "Privé" : NULL;
         float ow = measure_sp(F.semibold, over, 11, 1.6f).x, bw = badge ? measure(F.semibold, badge, 11).x + 20 : 0;
         float ox = cx - (ow + (badge ? bw + 10 : 0)) / 2;
         text_sp(F.semibold, over, ox, yy + 3, 11, 1.6f, with_alpha((Color){200, 202, 220, 255}, a));
@@ -1557,13 +1627,32 @@ static void draw_pack_view(int idx, float oy, int interactive, const float dy[EL
         char solo[200];
         snprintf(solo, sizeof solo, "Pack solo %s %s. Ajoute tes mods dans « Mods », puis clique sur Jouer.", loader_display(p->loader),
                  p->mc_version);
-        const char *desc = p->description[0] ? p->description : p->local ? solo : "Clique sur Jouer : tout s'installe automatiquement.";
+        const char *desc = p->description[0] ? p->description
+                           : p->local          ? solo
+                           : pack_is_game(p)   ? "Clique sur Jouer : le jeu s'installe et se met à jour tout seul."
+                                               : "Clique sur Jouer : tout s'installe automatiquement.";
         text_wrap_center(F.regular, desc, cx, y0 + 26 + 96 + 42 + dy[EL_DESC], 16, fminf(580, R - L - 40), 24, 3,
                          with_alpha((Color){200, 202, 220, 255}, al[EL_DESC]));
     }
 
     /* cartes, centrées au-dessus de la rangée du bas */
-    if (al[EL_CARDS] > 0.001f) {
+    if (al[EL_CARDS] > 0.001f && pack_is_game(p)) {
+        /* jeu externe : taille à télécharger, version, système */
+        int os = game_os_current(), nf = 0;
+        long long size = pack_game_size(p, os, &nf);
+        char sz[32];
+        if (nf) format_bytes(size, sz, sizeof sz);
+        else snprintf(sz, sizeof sz, "—");
+        float gap = 14 - 4 * log_k, cw = fminf(204, (R - L - 20 - 2 * gap) / 3);
+        float x = cx - (3 * cw + 2 * gap) / 2, cy = ROW_Y - 124 + oy + dy[EL_CARDS];
+        card_alpha = al[EL_CARDS];
+        draw_stat_card("card-size", (Rectangle){x, cy, cw, 88}, card_icon_size, "Taille", sz, C_TEXT, PAGE_HOME, 0);
+        draw_stat_card("card-ver", (Rectangle){x + cw + gap, cy, cw, 88}, card_icon_mods, "Version", p->game_version[0] ? p->game_version : "—",
+                       C_TEXT, PAGE_HOME, 0);
+        draw_stat_card("card-os", (Rectangle){x + 2 * (cw + gap), cy, cw, 88}, card_icon_game, nf ? "Disponible sur" : "Pas encore sur",
+                       GAME_OS_LABELS[os], nf ? C_OK : C_ERR, PAGE_HOME, 0);
+        card_alpha = 1;
+    } else if (al[EL_CARDS] > 0.001f) {
         char mods[32], ram[32], srv[64];
         snprintf(mods, sizeof mods, "%d", p->local && idx == U.sel ? U.nmods : pack_count_kind(p, "mod"));
         snprintf(ram, sizeof ram, "%.1f Go", U.cfg.ram_mb / 1024.0);
@@ -1616,6 +1705,8 @@ static void icon_chevron_down(Vector2 c, float s, Color col) {
     DrawLineEx((Vector2){c.x, c.y + s * 0.18f}, (Vector2){c.x + s * 0.3f, c.y - s * 0.12f}, 2.2f, col);
 }
 
+static void hint_above(const char *id, Rectangle anchor, const char *msg, int left);
+
 #define PLAY_W 330.0f
 #define PLAY_MENU_W 64.0f
 static Rectangle play_rect(void) { return (Rectangle){WIN_W - 24 - PLAY_W, ROW_Y, PLAY_W, ROW_H}; }
@@ -1649,8 +1740,35 @@ static void draw_bar_content(const snapshot *s, int idx) {
             if (b > a + 8) pill_gradient((Rectangle){a, track.y, b - a, 8}, C_ACCENT, C_ACCENT2);
         }
     } else if (s->game_running) {
-        text(F.semibold, "Minecraft est lancé", px, bar.y + 15, 15, C_TEXT);
-        text(F.regular, "Bon jeu ! Les logs s'affichent à droite.", px, bar.y + 37, 13, C_MUTED);
+        game_session gs;
+        game_session_get(&gs);
+        char line[160], st[128], det[128], sub[300];
+        snprintf(line, sizeof line, "%s est lancé", gs.external ? gs.pack_name : "Minecraft");
+        /* statut envoyé par le jeu (API locale), sinon le message habituel */
+        api_presence(gs.pack_slug, st, sizeof st, det, sizeof det);
+        if (st[0]) snprintf(sub, sizeof sub, "%s%s%s", st, det[0] ? "  ·  " : "", det);
+        else snprintf(sub, sizeof sub, "Bon jeu ! Les logs s'affichent à droite.");
+        text_fit(F.semibold, line, px, bar.y + 15, 15, pw, C_TEXT);
+        text_fit(F.regular, sub, px, bar.y + 37, 13, pw, st[0] ? C_ACCENT_HI : C_MUTED);
+    } else if (pack_is_game(p)) {
+        /* jeu externe : type, version, taille, état */
+        int os = game_os_current(), nf = 0;
+        long long size = pack_game_size(p, os, &nf);
+        char sz[32];
+        if (nf) format_bytes(size, sz, sizeof sz);
+        else snprintf(sz, sizeof sz, "—");
+        int inst = idx < MAX_PACKS && U.installed_rev[idx] >= 0;
+        const char *state = !nf ? "Indisponible" : has_update(idx) ? "Mise à jour" : inst ? "À jour" : "À installer";
+        Color stc = !nf ? C_ERR : has_update(idx) ? C_ACCENT : inst ? C_OK : C_MUTED;
+        const char *labels[] = {"TYPE", "VERSION", "TAILLE", "ÉTAT"};
+        const char *values[] = {"Jeu", p->game_version[0] ? p->game_version : "—", sz, state};
+        float cw = pw / 4;
+        for (int i = 0; i < 4; i++) {
+            float cx = px + i * cw;
+            text_sp(F.semibold, labels[i], cx, bar.y + 15, 10, 1.4f, C_DIM);
+            Color vc = i == 0 ? mix(C_ACCENT_HI, WHITE, 0.35f) : i == 3 ? stc : C_TEXT;
+            text_fit(F.bold, values[i], cx, bar.y + 32, 15, cw - 10, vc);
+        }
     } else {
         /* infos du pack : modloader, version du jeu, version du modloader, état */
         int vanilla = strcmp(p->loader, "vanilla") == 0;
@@ -1669,11 +1787,14 @@ static void draw_bar_content(const snapshot *s, int idx) {
 
     /* Jouer ▾ : action à gauche, menu à droite du trait */
     const char *label;
+    int game = pack_is_game(p), avail = game_available(p);
+    int need_login = !logged && !game; /* Minecraft demande un compte ; un jeu externe, non */
     if (s->game_running) label = "EN JEU";
-    else if (s->task == TASK_PLAY) label = s->no_launch ? "MISE À JOUR…" : "LANCEMENT…";
+    else if (s->task == TASK_PLAY) label = s->no_launch ? (s->repair ? "VÉRIFICATION…" : "MISE À JOUR…") : "LANCEMENT…";
     else if (s->task == TASK_LOGIN) label = "CONNEXION…";
     else if (s->task == TASK_IMPORT) label = "IMPORT…";
-    else if (!logged) label = "SE CONNECTER";
+    else if (need_login) label = "SE CONNECTER";
+    else if (!avail) label = "INDISPONIBLE";
     else label = has_update(idx) ? "METTRE À JOUR" : "JOUER";
     Rectangle main_r = {play.x, play.y, play.width - PLAY_MENU_W, play.height};
     Rectangle menu_r = {play.x + play.width - PLAY_MENU_W, play.y, PLAY_MENU_W, play.height};
@@ -1687,6 +1808,12 @@ static void draw_bar_content(const snapshot *s, int idx) {
         float pulse = 0.5f + 0.5f * sinf(ui_time * 4);
         DrawCircleV((Vector2){main_r.x + 52, main_r.y + main_r.height / 2}, 5 + pulse, C_OK);
         text_center(F.bold, label, main_r, 17, C_TEXT);
+    } else if (!need_login && !avail) {
+        /* jeu externe sans fichiers pour ce système */
+        pill_gradient(play, (Color){52, 48, 66, 255}, (Color){44, 40, 58, 255});
+        text_center(F.bold, label, main_r, 17, C_DIM);
+        if (ui_mouse_in(main_r))
+            hint_above("hint-unavail", main_r, "Ce jeu n'a pas encore de version pour ce système", 0);
     } else {
         float pulse = 0.5f + 0.5f * sinf(ui_time * 2.2f);
         if (!busy) glow(play, play.height / 2, with_alpha(C_ACCENT2, 0.6f), 0, 20 + 10 * pulse);
@@ -1698,8 +1825,8 @@ static void draw_bar_content(const snapshot *s, int idx) {
             rrect(play, play.height / 2, with_alpha(WHITE, 0.12f * mh));
             EndScissorMode();
         }
-        int upd = logged && has_update(idx);
-        icon_fn ic = !logged ? NULL : upd ? icon_download : icon_play;
+        int upd = !need_login && has_update(idx);
+        icon_fn ic = need_login ? NULL : upd ? icon_download : icon_play;
         Vector2 m = measure(F.bold, label, 17);
         float lx = main_r.x + (main_r.width - m.x - (ic ? 30 : 0)) / 2;
         if (ic) ic((Vector2){lx + 10, main_r.y + main_r.height / 2}, 18, WHITE);
@@ -1707,7 +1834,7 @@ static void draw_bar_content(const snapshot *s, int idx) {
         if (mhot) {
             ui_hand();
             if (ui_btn_released()) {
-                if (!logged) begin_login();
+                if (need_login) begin_login();
                 else if (start_task(TASK_PLAY, upd) == 0) U.progress_smooth = 0;
             }
         }
@@ -1890,8 +2017,9 @@ static void draw_log_panel(float k) {
     float pulse = 0.5f + 0.5f * sinf(ui_time * 4);
     DrawCircleV((Vector2){r.x + 24, r.y + 27}, 4 + pulse, with_alpha(gs.running ? C_OK : C_MUTED, a));
     text(F.bold, "Logs du jeu", r.x + 38, r.y + 15, 16, with_alpha(C_TEXT, a));
-    char sub[96];
-    snprintf(sub, sizeof sub, "%s · Minecraft %s", gs.pack_name, gs.mc);
+    char sub[192];
+    if (gs.external) snprintf(sub, sizeof sub, "%s%s%s", gs.pack_name, gs.mc[0] ? " · v" : "", gs.mc);
+    else snprintf(sub, sizeof sub, "%s · Minecraft %s", gs.pack_name, gs.mc);
     text_fit(F.medium, sub, r.x + 38, r.y + 36, 11, r.width - 38 - 100, with_alpha(C_DIM, a));
     if (bar_icon_button("log-copy", (Rectangle){r.x + r.width - 92, r.y + 12, 36, 36}, icon_copy, "Copier les logs", 1)) copy_report(&gs);
     if (bar_icon_button("log-dir", (Rectangle){r.x + r.width - 48, r.y + 12, 36, 36}, icon_folder_fn, "Dossier des logs", 1))
@@ -2003,10 +2131,16 @@ static void draw_crash_modal(float appear) {
     DrawCircleV(ic, 24, with_alpha(C_ERR, 0.16f));
     rrect((Rectangle){ic.x - 2, ic.y - 12, 4, 14}, 2, C_ERR);
     DrawCircleV((Vector2){ic.x, ic.y + 9}, 2.6f, C_ERR);
-    text(F.bold, "Minecraft a planté", card.x + 96, card.y + 30, 24, C_TEXT);
-    char info[256];
-    snprintf(info, sizeof info, "%s · Minecraft %s · %s · code %d", gs->pack_name, gs->mc, gs->loader[0] ? gs->loader : "vanilla",
-             gs->exit_code);
+    char title[128], info[256];
+    if (gs->external) {
+        snprintf(title, sizeof title, "%s s'est fermé sur une erreur", gs->pack_name);
+        snprintf(info, sizeof info, "Jeu externe%s%s · code %d", gs->mc[0] ? " · v" : "", gs->mc, gs->exit_code);
+    } else {
+        snprintf(title, sizeof title, "Minecraft a planté");
+        snprintf(info, sizeof info, "%s · Minecraft %s · %s · code %d", gs->pack_name, gs->mc, gs->loader[0] ? gs->loader : "vanilla",
+                 gs->exit_code);
+    }
+    text_fit(F.bold, title, card.x + 96, card.y + 30, 24, w - 96 - 70, C_TEXT);
     text_fit(F.medium, info, card.x + 96, card.y + 62, 13, w - 96 - 70, C_MUTED);
 
     /* fermer */
@@ -2026,8 +2160,10 @@ static void draw_crash_modal(float appear) {
     text_sp(F.semibold, "ERREUR", box.x + 16, box.y + 14, 10, 1.4f, (Color){255, 140, 140, 255});
     text_wrap(F.regular, CR.summary, box.x + 16, box.y + 34, 13, box.width - 32, 19, 4, (Color){230, 220, 226, 255});
     text_wrap(F.regular,
-              "Les logs contiennent tout ce qu'il faut pour comprendre le problème : version du launcher, du jeu, du pack et du "
-              "loader, nombre de mods, rapport de plantage et latest.log. Ton jeton de connexion n'y figure pas.",
+              gs->external ? "Les logs contiennent la version du launcher et du jeu, le système et toute la sortie du jeu : de quoi "
+                             "comprendre le problème. Ton jeton de connexion n'y figure pas."
+                           : "Les logs contiennent tout ce qu'il faut pour comprendre le problème : version du launcher, du jeu, du pack et du "
+                             "loader, nombre de mods, rapport de plantage et latest.log. Ton jeton de connexion n'y figure pas.",
               card.x + 32, box.y + box.height + 16, 12, w - 64, 18, 3, C_DIM);
 
     float by = card.y + h - 74;
@@ -2251,6 +2387,38 @@ static void draw_menus(const snapshot *s) {
             U.menu_open = 0;
             return;
         }
+        if (pack_is_game(p)) {
+            int idx = U.sel, inst = idx >= 0 && idx < MAX_PACKS && U.installed_rev[idx] >= 0;
+            int armed = U.game_uninst_t > 0 && ui_time - U.game_uninst_t < 4;
+            menu_item gi[4] = {
+                {"Dossier du jeu", "Fichiers installés sur cet ordinateur", 1},
+                {"Réglages", "Options du launcher, compte", 1},
+                {"Réparer le jeu", "Vérifie chaque fichier, retélécharge ceux abîmés", !busy && inst && game_available(p)},
+                {armed ? "Confirmer la désinstallation" : "Désinstaller", armed ? "Clique encore : les fichiers du jeu seront supprimés"
+                                                                              : "Libère la place (le jeu reste dans la liste)",
+                 !busy && inst},
+            };
+            if (U.menu_open != 1) a1 = fminf(a1, 0.99f);
+            int c = draw_menu("menu-play", play_rect(), 1, gi, 4, a1);
+            if (U.menu_open == 1 && c != -1) {
+                U.menu_open = 0;
+                char *dir = pack_instance_dir(p);
+                if (c == 0) open_path(dir);
+                else if (c == 1) set_page(PAGE_SETTINGS);
+                else if (c == 2 && start_task_ex(TASK_PLAY, 1, 1) == 0) U.progress_smooth = 0;
+                else if (c == 3 && !armed) {
+                    U.game_uninst_t = ui_time;
+                    U.menu_open = 1; /* reste ouvert pour la confirmation */
+                } else if (c == 3) {
+                    U.game_uninst_t = 0;
+                    remove_tree(dir);
+                    refresh_installed();
+                    ui_toast(1, "%s désinstallé", p->name);
+                }
+                free(dir);
+            }
+            return;
+        }
         server_status st;
         int online = p->server_address[0] && get_ping(p->slug, &st) && st.online;
         char mods_sub[64];
@@ -2305,24 +2473,27 @@ static void draw_library_sheet(float appear) {
     rrect_lines(sh, 26, 1, with_alpha(C_BORDER, appear));
     if (appear < 0.99f && !U.lib_open) return;
 
-    int n_on = 0, n_inst = 0;
+    int n_on = 0, n_inst = 0, n_games = 0;
     for (int i = 0; i < U.packs.n; i++) {
         if (!U.packs.v[i].local) n_on++;
+        if (pack_is_game(&U.packs.v[i])) n_games++;
         if (U.packs.v[i].local || (i < MAX_PACKS && U.installed_rev[i] >= 0)) n_inst++;
     }
     text(F.bold, "Bibliothèque", sh.x + 26, sh.y + 20, 22, C_TEXT);
-    char sub[96];
-    snprintf(sub, sizeof sub, "%d pack%s · %d installé%s", U.packs.n, U.packs.n > 1 ? "s" : "", n_inst, n_inst > 1 ? "s" : "");
+    char sub[128], games[32] = "";
+    int n_packs = U.packs.n - n_games;
+    if (n_games) snprintf(games, sizeof games, " · %d jeu%s", n_games, n_games > 1 ? "x" : "");
+    snprintf(sub, sizeof sub, "%d pack%s%s · %d installé%s", n_packs, n_packs > 1 ? "s" : "", games, n_inst, n_inst > 1 ? "s" : "");
     text(F.medium, sub, sh.x + 26, sh.y + 50, 12, C_DIM);
     Rectangle close = {sh.x + sh.width - 54, sh.y + 20, 36, 36};
     if (ui_icon_button("lib-close", close, icon_close, (Color){255, 255, 255, 18}, C_MUTED) || IsKeyPressed(KEY_ESCAPE)) {
         U.lib_open = 0;
         return;
     }
-    static const char *filters[] = {"Tous", "En ligne", "Solo"};
-    ui_segmented("lib-filter", (Rectangle){close.x - 12 - 270, sh.y + 18, 270, 40}, filters, 3, &U.lib_filter);
-    ui_text_input("lib-search", (Rectangle){close.x - 12 - 270 - 12 - 220, sh.y + 18, 220, 40}, U.lib_query, sizeof U.lib_query,
-                  "Rechercher un pack…", 0);
+    static const char *filters[] = {"Tous", "Minecraft", "Jeux", "Solo"};
+    ui_segmented("lib-filter", (Rectangle){close.x - 12 - 360, sh.y + 18, 360, 40}, filters, 4, &U.lib_filter);
+    ui_text_input("lib-search", (Rectangle){close.x - 12 - 360 - 12 - 200, sh.y + 18, 200, 40}, U.lib_query, sizeof U.lib_query,
+                  "Rechercher…", 0);
     DrawRectangle((int)sh.x + 1, (int)(sh.y + 76), (int)sh.width - 2, 1, C_BORDER);
 
     /* grille de cartes (3 colonnes), défilante */
@@ -2331,7 +2502,8 @@ static void draw_library_sheet(float appear) {
     int idx[256], n = 0;
     for (int i = 0; i < U.packs.n && n < 256; i++) {
         const pack *p = &U.packs.v[i];
-        if ((U.lib_filter == 1 && p->local) || (U.lib_filter == 2 && !p->local)) continue;
+        int g = pack_is_game(p);
+        if ((U.lib_filter == 1 && (p->local || g)) || (U.lib_filter == 2 && !g) || (U.lib_filter == 3 && !p->local)) continue;
         if (U.lib_query[0] && !contains_ci(p->name, U.lib_query)) continue;
         idx[n++] = i;
     }
@@ -2361,10 +2533,12 @@ static void draw_library_sheet(float appear) {
         text_fit(F.black, p->name, art.x + 54, art.y + art.height - 38, 18, art.width - 64, C_TEXT);
         char lbl[64], meta[96];
         pack_loader_label(p, lbl, sizeof lbl);
-        snprintf(meta, sizeof meta, "%s · %s", lbl, p->mc_version);
+        if (pack_is_game(p)) snprintf(meta, sizeof meta, "Jeu%s%s", p->game_version[0] ? " · v" : "", p->game_version);
+        else snprintf(meta, sizeof meta, "%s · %s", lbl, p->mc_version);
         text_fit(F.medium, meta, d.x + 14, d.y + 114, 12, d.width - 120, C_MUTED);
-        const char *st = p->local ? "Solo" : has_update(i) ? "Mise à jour" : i < MAX_PACKS && U.installed_rev[i] >= 0 ? "Installé" : "À installer";
-        Color stc = p->local ? (Color){110, 182, 255, 255} : has_update(i) ? C_ACCENT_HI : i < MAX_PACKS && U.installed_rev[i] >= 0 ? C_OK : C_MUTED;
+        int avail = game_available(p);
+        const char *st = p->local ? "Solo" : !avail ? "Indisponible" : has_update(i) ? "Mise à jour" : i < MAX_PACKS && U.installed_rev[i] >= 0 ? "Installé" : "À installer";
+        Color stc = p->local ? (Color){110, 182, 255, 255} : !avail ? C_DIM : has_update(i) ? C_ACCENT_HI : i < MAX_PACKS && U.installed_rev[i] >= 0 ? C_OK : C_MUTED;
         float sw = measure(F.semibold, st, 11).x + 18;
         Rectangle chip = {d.x + d.width - 14 - sw, d.y + 110, sw, 22};
         rrect(chip, 11, with_alpha(stc, 0.15f));
@@ -3250,10 +3424,11 @@ static void do_install(void) {
     }
     U.inst_open = 0;
 #ifdef __APPLE__
-    if (install_restart() == 0) U.quit_req = 1; /* la copie de Applications prend le relais */
+    if (relaunch(install_restart) == 0) U.quit_req = 1; /* la copie de Applications prend le relais */
 #else
     const char *ai = getenv("APPIMAGE");
-    if (install_restart() == 0 && ai && !strstr(ai, "/.local/bin/")) U.quit_req = 1;
+    int handover = ai && !strstr(ai, "/.local/bin/"); /* la copie installée prend le relais */
+    if ((handover ? relaunch(install_restart) : install_restart()) == 0 && handover) U.quit_req = 1;
     else ui_toast(1, "Stroka Launcher est dans le menu des applications");
 #endif
 }
@@ -4205,7 +4380,7 @@ static void update_accent(void) {
 static void update_music(const snapshot *s) {
     const pack_file *f = U.cfg.install_music ? pack_music(current_pack()) : NULL;
     const char *url = f ? f->url : "";
-    int audible = f && !s->game_running && !IsWindowMinimized();
+    int audible = f && !s->game_running && !IsWindowMinimized() && !g_hidden;
 
     /* musique du pack affiché : téléchargée une fois (en arrière-plan) */
     if (f && strcmp(MU.want_url, url) != 0) {
@@ -4397,7 +4572,7 @@ static void draw_settings(const snapshot *s, float oy) {
         snprintf(lbl, sizeof lbl, "Importer dans %s", cp ? cp->name : "le pack");
         float bw = fminf(320, measure(F.semibold, lbl, 15).x + 70);
         if (ui_button("set-import", (Rectangle){r.x + r.width - 28 - bw, r.y + 32, bw, 44}, lbl, icon_download, BTN_GHOST,
-                      cp && s->task == TASK_IDLE && !s->game_running))
+                      cp && !pack_is_game(cp) && s->task == TASK_IDLE && !s->game_running))
             open_import();
     }
 
@@ -4555,7 +4730,12 @@ static void handle_task_results(void) {
     } else if (task == TASK_PLAY && !ok) {
         ui_toast(2, "%s", error);
     } else if (task == TASK_PLAY && no_launch) {
-        ui_toast(1, "Pack à jour : tu peux jouer !");
+        LOCK();
+        int repair = S.task_repair;
+        UNLOCK();
+        const pack *cp = current_pack();
+        if (repair) ui_toast(1, "Fichiers vérifiés : %s est réparé", cp ? cp->name : "le jeu");
+        else ui_toast(1, cp && pack_is_game(cp) ? "Jeu à jour : tu peux jouer !" : "Pack à jour : tu peux jouer !");
     }
     if (task == TASK_IMPORT) {
         LOCK();
@@ -4591,7 +4771,7 @@ static int draw_update_button(const snapshot *s) {
     S.upd_done = 0;
     UNLOCK();
     if (done) {
-        if (rc == 0 && updater_restart() == 0) return 1;
+        if (rc == 0 && relaunch(updater_restart) == 0) return 1;
         ui_toast(2, "Mise à jour impossible : %s", rc ? err : "redémarrage impossible");
     }
     if (state != 2 && !busy) return 0;
@@ -4611,7 +4791,7 @@ static int draw_update_button(const snapshot *s) {
     text(F.semibold, label, r.x + 32, r.y + (r.height - 16) / 2, 13, WHITE);
     if (hot) {
         ui_hand();
-        const char *tip = s->game_running ? "Ferme Minecraft pour mettre à jour le launcher"
+        const char *tip = s->game_running ? "Ferme le jeu pour mettre à jour le launcher"
                           : installable   ? "Installer la nouvelle version et redémarrer"
                                           : "Ouvrir la page de téléchargement";
         Vector2 tm = measure(F.medium, tip, 12);
@@ -4644,19 +4824,84 @@ static int export_icon(const char *path) {
     return rc;
 }
 
+/* ---------- zone de notification, instance unique ---------- */
+
+static void window_hide(void) {
+    if (g_hidden) return;
+    U.menu_open = 0;
+    SetWindowState(FLAG_WINDOW_HIDDEN);
+    tray_app_hidden(1);
+    g_hidden = 1;
+}
+
+static void window_show(void) {
+    if (g_hidden) {
+        tray_app_hidden(0);
+        ClearWindowState(FLAG_WINDOW_HIDDEN);
+        g_hidden = 0;
+    }
+    if (IsWindowMinimized()) RestoreWindow();
+    SetWindowFocused();
+}
+
+/* Stroka déjà ouvert (par exemple rangé dans la zone de notification) ? On lui demande de se montrer (show), par son
+ * API locale (adresse et jeton dans data/api.json) : 1 s'il a répondu, et cette copie s'arrête là. */
+static int running_instance(int show) {
+    char *p = path_join(data_dir(), "api.json");
+    char *data = read_file(p, NULL);
+    free(p);
+    cJSON *j = data ? cJSON_Parse(data) : NULL;
+    free(data);
+    const char *url = cJSON_GetStringValue(cJSON_GetObjectItem(j, "url"));
+    const char *tok = cJSON_GetStringValue(cJSON_GetObjectItem(j, "token"));
+    int shown = 0;
+    if (url && tok && strncmp(url, "http://127.0.0.1:", 17) == 0) {
+        char *full = xasprintf("%s%s", url, show ? "/v1/launcher/show" : "/v1/info");
+        char *auth = xasprintf("Authorization: Bearer %s", tok);
+        const char *h[] = {auth, "Content-Type: application/json", NULL};
+        http_resp r;
+        shown = http_request(show ? "POST" : "GET", full, h, show ? "{}" : NULL, &r) == 0 && r.status == 200;
+        http_resp_free(&r);
+        free(auth);
+        free(full);
+    }
+    cJSON_Delete(j);
+    return shown;
+}
+
+/* Relance du launcher (mise à jour, copie installée) : cette copie retire son API avant, sinon la nouvelle la
+ * prendrait pour une instance déjà ouverte et s'arrêterait. Elle la remet si la relance échoue. */
+static int relaunch(int (*fn)(void)) {
+    api_stop();
+    int rc = fn();
+    if (rc != 0) api_start();
+    return rc;
+}
+
 /* ---------- boucle principale ---------- */
 
-int main(void) {
+int main(int argc, char **argv) {
+    /* --hidden : démarre rangé dans la barre des menus / zone de notification (lancement à l'ouverture de session) */
+    int start_hidden = 0;
+    for (int i = 1; i < argc; i++)
+        if (strcmp(argv[i], "--hidden") == 0) start_hidden = 1;
     const char *icon_out = getenv("STROKA_ICON");
     if (icon_out) return export_icon(icon_out);
 
     http_global_init();
     data_dir();
+    /* déjà ouvert (souvent rangé dans la zone de notification) : on le ramène au premier plan */
+    if (!getenv("STROKA_SCREENSHOT") && running_instance(!start_hidden)) {
+        http_global_cleanup();
+        return 0;
+    }
     settings_load(&U.cfg);
     packs_set_access_keys(U.cfg.access_keys);
     /* partage sur le réseau local : ce launcher sert les fichiers qu'il a, et cherche ceux qui lui manquent */
     p2p_set_enabled(U.cfg.lan_share);
     if (U.cfg.lan_share && !getenv("STROKA_SCREENSHOT")) p2p_start();
+    /* API locale pour les jeux externes et les mods (voir docs/API.md) */
+    if (!getenv("STROKA_SCREENSHOT") || (getenv("STROKA_PAGE") && strcmp(getenv("STROKA_PAGE"), "play") == 0)) api_start();
     /* copie portable (Téléchargements, image disque, AppImage) : proposer l'installation */
     if (!U.cfg.install_dismissed && !getenv("STROKA_SCREENSHOT") && install_available(U.inst_target, sizeof U.inst_target))
         U.inst_open = 1;
@@ -4680,6 +4925,13 @@ int main(void) {
     /* icônes des packs solo : générées ici, hors de toute phase de dessin */
     for (int i = 0; i < brand_logo_preset_count(); i++) free(preset_logo_path(i));
     scene_init((unsigned)time(NULL));
+    if (!getenv("STROKA_SCREENSHOT")) {
+        /* icône dans la barre des menus / zone de notification : fermer la fenêtre la range au lieu de quitter */
+        char *ic = path_join(data_dir(), "cache/tray/stroka.png");
+        if (brand_tray_icon(ic, 64) == 0 || file_exists(ic)) g_tray = tray_init(ic, "Stroka Launcher") == 0;
+        free(ic);
+        if (g_tray && start_hidden) window_hide();
+    }
     refresh_packs();
     spawn(ping_thread, NULL);
     updater_cleanup();                 /* restes de la mise à jour précédente */
@@ -4703,7 +4955,20 @@ int main(void) {
     int dev_import = dev_page && strcmp(dev_page, "import") == 0; /* captures : fenêtre d'import ouverte */
 
     int quit = 0;
-    while (!quit && !WindowShouldClose()) {
+    while (!quit) {
+        if (WindowShouldClose()) {
+#ifdef __APPLE__
+            break; /* Cmd+Q, « Quitter » du Dock : on quitte vraiment */
+#else
+            if (!g_tray || dev_shot) break;
+            glfwSetWindowShouldClose(glfwGetCurrentContext(), 0); /* Alt+F4 : on range */
+            window_hide();
+#endif
+        }
+        int ta = g_tray ? tray_poll() : TRAY_NONE;
+        if (ta == TRAY_OPEN) window_show();
+        else if (ta == TRAY_QUIT) break;
+
         snapshot s;
         LOCK();
         s.task = S.task;
@@ -4715,6 +4980,7 @@ int main(void) {
         memcpy(s.dev_code, S.dev_code, sizeof s.dev_code);
         s.game_running = S.game_running;
         s.no_launch = S.task_no_launch;
+        s.repair = S.task_repair;
         memcpy(s.name, S.name, sizeof s.name);
         UNLOCK();
 
@@ -4725,7 +4991,7 @@ int main(void) {
         int focused = IsWindowFocused();
         static int was_focused = 1;
         if (s.task == TASK_IDLE && U.packs_state != 0 &&
-            (GetTime() - U.last_refresh > 30 || (focused && !was_focused && GetTime() - U.last_refresh > 5)))
+            (GetTime() - U.last_refresh > (g_hidden ? 300 : 30) || (focused && !was_focused && GetTime() - U.last_refresh > 5)))
             refresh_packs_ex(1);
         was_focused = focused;
         update_head_texture();
@@ -4790,8 +5056,26 @@ int main(void) {
         }
 
         check_crash();
+        if (CR.open && g_hidden) window_show(); /* jeu planté pendant que la fenêtre était rangée */
+        /* demandes des jeux (API locale) : notifications, retour au launcher (et autre copie lancée) */
+        api_ui_msg am;
+        while (api_poll_ui(&am)) {
+            if (am.type == API_UI_SHOW) {
+                window_show();
+            } else {
+                int k = find_slug(&U.packs, am.game);
+                if (k >= 0) ui_toast(am.kind, "%s : %s", U.packs.v[k].name, am.text);
+                else ui_toast(am.kind, "%s", am.text);
+            }
+        }
         um_take_search();
         update_music(&s);
+        if (g_hidden) {
+            /* rangée : rien à dessiner, on écoute seulement le système (menu de l'icône) quelques fois par seconde */
+            PollInputEvents();
+            sleep_ms(100); /* pas WaitTime : il finit par une attente active */
+            continue;
+        }
         update_accent();
         update_key_refresh();
         ui_begin_frame(U.login_open || U.um_open || U.mig_open || U.sp_open || U.key_open || U.players_open || U.inst_open || U.uninst_open ||
@@ -4813,7 +5097,10 @@ int main(void) {
         else if (U.page == PAGE_SOLO) draw_solo_page(oy);
         else draw_settings(&s, oy);
         draw_sidebar();
-        quit = ui_titlebar(WIN_W, TITLE_H, SIDEBAR_W, "STROKA", "LAUNCHER");
+        if (ui_titlebar(WIN_W, TITLE_H, SIDEBAR_W, "STROKA", "LAUNCHER")) {
+            if (g_tray && !dev_shot) window_hide(); /* reste ouvert dans la barre des menus / zone de notification */
+            else quit = 1;
+        }
         if (draw_update_button(&s)) quit = 1; /* nouvelle version lancée : on laisse la place */
         if (U.quit_req) quit = 1;              /* copie installée lancée : on laisse la place */
 
@@ -4854,6 +5141,8 @@ int main(void) {
     LOCK();
     S.cancel = 1;
     UNLOCK();
+    api_stop();
+    tray_shutdown();
     unload_gfx();
     music_shutdown();
     if (U.has_head) UnloadTexture(U.head);

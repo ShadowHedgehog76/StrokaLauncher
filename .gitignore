@@ -5,7 +5,7 @@ AppDir-*/
 StrokaLauncher
 StrokaAdmin
 stroka-cli
-stroka
+/stroka
 *.exe
 *.o
 *.a

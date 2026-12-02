@@ -73,6 +73,7 @@ void icon_chip(Vector2 c, float s, Color col);
 void icon_check(Vector2 c, float s, Color col);
 void icon_refresh(Vector2 c, float s, Color col);
 void icon_download(Vector2 c, float s, Color col);
+void icon_gamepad(Vector2 c, float s, Color col);
 void spinner(Vector2 c, float r, float t, Color col);
 
 #endif

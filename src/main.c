@@ -1,9 +1,11 @@
 /* Stroka Launcher — version terminal */
 
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
+#include "api.h"
 #include "auth.h"
 #include "game.h"
 #include "http.h"
@@ -24,7 +26,24 @@ static int do_login(account *acc) {
     return 0;
 }
 
-static int do_play(account *acc, const pack *p) {
+static int do_play(account *acc, const pack *p, const pack_list *all) {
+    /* API locale : le jeu ou les mods peuvent parler au launcher pendant la partie */
+    if (api_start() == 0) {
+        api_set_player(acc->name, acc->uuid);
+        api_set_packs(all);
+        api_set_selected(p->slug);
+    }
+    settings st;
+    settings_load(&st);
+    launch_opts o = {st.ram_mb, st.join_server, 0, 0};
+    if (pack_is_game(p)) { /* jeu externe : pas besoin de compte Minecraft */
+        if (acc->name && auth_ensure_valid(acc) != 0) printf("  (session Minecraft expirée : le jeu ne verra pas ton compte)\n");
+        if (game_launch(acc->name ? acc : NULL, p, &o) != 0) {
+            printf("\n  \033[31mErreur : %s\033[0m\n", last_error());
+            return -1;
+        }
+        return 0;
+    }
     if (!acc->name) {
         printf("\n  Un compte Minecraft officiel est requis pour jouer.\n");
         if (do_login(acc) != 0) return -1;
@@ -33,9 +52,6 @@ static int do_play(account *acc, const pack *p) {
         printf("  \033[31m%s\033[0m\n", last_error());
         return -1;
     }
-    settings st;
-    settings_load(&st);
-    launch_opts o = {st.ram_mb, st.join_server, 0};
     if (game_launch(acc, p, &o) != 0) {
         printf("\n  \033[31mErreur : %s\033[0m\n", last_error());
         return -1;
@@ -48,7 +64,14 @@ static void print_packs(const pack_list *l) {
     for (int i = 0; i < l->n; i++) {
         char loader[96];
         pack_loader_label(&l->v[i], loader, sizeof loader);
-        printf("  [%d] %-24s %s • Minecraft %s  (%s)\n", i + 1, l->v[i].name, loader, l->v[i].mc_version, l->v[i].slug);
+        if (pack_is_game(&l->v[i])) {
+            int n = 0;
+            pack_game_size(&l->v[i], game_os_current(), &n);
+            printf("  [%d] %-24s Jeu %s%s  (%s)\n", i + 1, l->v[i].name, l->v[i].game_version, n ? "" : " • indisponible sur ce système",
+                   l->v[i].slug);
+        } else {
+            printf("  [%d] %-24s %s • Minecraft %s  (%s)\n", i + 1, l->v[i].name, loader, l->v[i].mc_version, l->v[i].slug);
+        }
     }
 }
 
@@ -56,6 +79,46 @@ static const pack *find_pack(const pack_list *l, const char *slug) {
     for (int i = 0; i < l->n; i++)
         if (strcmp(l->v[i].slug, slug) == 0) return &l->v[i];
     return NULL;
+}
+
+/* API locale seule, pour développer un jeu ou un mod sans l'interface (voir docs/API.md) */
+static volatile sig_atomic_t g_stop_api;
+static void on_sigint(int sig) {
+    (void)sig;
+    g_stop_api = 1;
+}
+
+static int do_api(account *acc) {
+    if (api_start() != 0) {
+        printf("  \033[31m%s\033[0m\n", last_error());
+        return 1;
+    }
+    api_set_player(acc->name, acc->uuid);
+    pack_list packs;
+    if (packs_fetch(&packs, NULL) >= 0) {
+        api_set_packs(&packs);
+        if (packs.n) api_set_selected(packs.v[0].slug);
+    }
+    printf("\n  API locale du launcher : %s\n", api_url());
+    printf("  Jeton développeur      : %s\n", api_dev_token());
+    printf("  (aussi dans %s/api.json)\n\n", data_dir());
+    printf("  Exemple : curl -H 'Authorization: Bearer %s' %s/v1/info\n", api_dev_token(), api_url());
+    printf("  Ctrl+C pour arrêter.\n\n");
+    fflush(stdout);
+    signal(SIGINT, on_sigint); /* Ctrl+C : arrêt propre (événement « shutdown » aux jeux, api.json retiré) */
+    signal(SIGTERM, on_sigint);
+    while (!g_stop_api) {
+        api_ui_msg m;
+        while (api_poll_ui(&m)) {
+            if (m.type == API_UI_NOTIFY) printf("  [notification%s%s] %s\n", m.game[0] ? " de " : "", m.game, m.text);
+            else printf("  [le jeu%s%s demande d'afficher le launcher]\n", m.game[0] ? " " : "", m.game);
+            fflush(stdout);
+        }
+        sleep_ms(200);
+    }
+    printf("\n  API arrêtée.\n");
+    packs_free(&packs);
+    return 0;
 }
 
 int main(int argc, char **argv) {
@@ -68,8 +131,10 @@ int main(int argc, char **argv) {
         rc = do_login(&acc) == 0 ? 0 : 1;
     } else if (argc > 1 && strcmp(argv[1], "logout") == 0) {
         auth_logout();
+    } else if (argc > 1 && strcmp(argv[1], "api") == 0) {
+        rc = do_api(&acc);
     } else if (argc > 1 && strcmp(argv[1], "packs") != 0 && strcmp(argv[1], "play") != 0) {
-        printf("Usage : %s [packs | play <pack> | login | logout]\n", argv[0]);
+        printf("Usage : %s [packs | play <pack> | login | logout | api]\n", argv[0]);
         rc = 1;
     } else {
         pack_list packs;
@@ -82,20 +147,21 @@ int main(int argc, char **argv) {
             if (argc > 2 && strcmp(argv[1], "play") == 0) {
                 const pack *p = find_pack(&packs, argv[2]);
                 if (!p) printf("  Pack « %s » introuvable.\n", argv[2]);
-                rc = p && do_play(&acc, p) == 0 ? 0 : 1;
+                rc = p && do_play(&acc, p, &packs) == 0 ? 0 : 1;
             } else {
                 print_packs(&packs);
                 if (argc == 1 && packs.n > 0) {
                     printf("\n  Numéro du pack à lancer (0 pour quitter) : ");
                     char line[32];
                     int n = fgets(line, sizeof line, stdin) ? atoi(line) : 0;
-                    if (n >= 1 && n <= packs.n) rc = do_play(&acc, &packs.v[n - 1]) == 0 ? 0 : 1;
+                    if (n >= 1 && n <= packs.n) rc = do_play(&acc, &packs.v[n - 1], &packs) == 0 ? 0 : 1;
                 }
             }
         }
         packs_free(&packs);
     }
 
+    api_stop();
     account_free(&acc);
     http_global_cleanup();
     return rc;

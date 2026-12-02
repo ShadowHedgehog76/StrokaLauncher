@@ -65,13 +65,22 @@ alter table public.packs add column if not exists allow_user_mods boolean not nu
 alter table public.packs add column if not exists theme text;
 -- Pack privé : visible seulement par les launchers qui envoient sa clé (en-tête x-stroka-keys), null = public
 alter table public.packs add column if not exists access_key text;
+-- Type : « minecraft » (pack Minecraft) ou « game » (jeu externe : fichiers par système, lancés tels quels)
+alter table public.packs add column if not exists kind text not null default 'minecraft'
+    check (kind in ('minecraft', 'game'));
+-- Jeu externe : version affichée et fichier lancé par système
+--   {"version": "1.0.2", "launch": {"windows": {"exec": "MonJeu.exe", "args": "--fullscreen"}, "macos": {…}, "linux": {…}}}
+alter table public.packs add column if not exists game jsonb;
+-- Gros fichier découpé en morceaux (limite de taille du stockage) : [{"url", "sha1", "size"}, …] dans l'ordre, null sinon
+alter table public.pack_files add column if not exists parts jsonb;
 
 create index if not exists pack_files_pack_id_idx on public.pack_files (pack_id);
 
--- Dossiers autorisés (mise à jour des bases créées avant l'ajout de « essential/ », config du mod Essential)
+-- Dossiers autorisés (mise à jour des bases créées avant l'ajout de « essential/ », config du mod Essential,
+-- et des jeux externes : un dossier par système, « windows/ », « macos/ », « linux/ »)
 alter table public.pack_files drop constraint if exists pack_files_path_check;
 alter table public.pack_files add constraint pack_files_path_check check (
-    path ~ '^(mods|config|defaultconfigs|kubejs|resourcepacks|shaderpacks|essential)/'
+    path ~ '^(mods|config|defaultconfigs|kubejs|resourcepacks|shaderpacks|essential|windows|macos|linux)/'
     and path !~ '(^|/)\.\.(/|$)'
     and path !~ '\\'
 );
@@ -123,9 +132,33 @@ as $$
         or (p_published and (nullif(p_access_key, '') is null or p_access_key = any(public.request_access_keys())));
 $$;
 
+-- Fonctions du launcher qui fait la requête : en-tête « x-stroka-features: games,… »
+create or replace function public.request_features()
+returns text[]
+language sql
+stable
+as $$
+    select coalesce(
+        string_to_array(nullif(current_setting('request.headers', true)::json ->> 'x-stroka-features', ''), ','),
+        '{}'::text[]
+    );
+$$;
+
+-- Comme pack_visible, et les jeux externes seulement pour les launchers qui savent les installer
+-- (les versions plus anciennes du launcher les prendraient pour des packs Minecraft)
+create or replace function public.pack_visible_kind(p_published boolean, p_access_key text, p_kind text)
+returns boolean
+language sql
+stable
+as $$
+    select public.is_admin()
+        or (public.pack_visible(p_published, p_access_key)
+            and (coalesce(p_kind, 'minecraft') = 'minecraft' or 'games' = any(public.request_features())));
+$$;
+
 drop policy if exists "packs: lecture" on public.packs;
 create policy "packs: lecture" on public.packs
-    for select to anon, authenticated using (public.pack_visible(published, access_key));
+    for select to anon, authenticated using (public.pack_visible_kind(published, access_key, kind));
 
 drop policy if exists "packs: écriture admin" on public.packs;
 create policy "packs: écriture admin" on public.packs
@@ -134,7 +167,7 @@ create policy "packs: écriture admin" on public.packs
 drop policy if exists "fichiers: lecture" on public.pack_files;
 create policy "fichiers: lecture" on public.pack_files
     for select to anon, authenticated using (
-        exists (select 1 from public.packs p where p.id = pack_id and public.pack_visible(p.published, p.access_key))
+        exists (select 1 from public.packs p where p.id = pack_id and public.pack_visible_kind(p.published, p.access_key, p.kind))
     );
 
 drop policy if exists "fichiers: écriture admin" on public.pack_files;
@@ -148,6 +181,8 @@ grant select on public.admins to authenticated;
 grant execute on function public.is_admin() to anon, authenticated;
 grant execute on function public.request_access_keys() to anon, authenticated;
 grant execute on function public.pack_visible(boolean, text) to anon, authenticated;
+grant execute on function public.request_features() to anon, authenticated;
+grant execute on function public.pack_visible_kind(boolean, text, text) to anon, authenticated;
 
 -- ---------------------------------------------------------------------------
 -- Stockage : bucket public « packs » (lecture libre, envoi réservé aux admins)
@@ -216,8 +251,9 @@ begin
         raise exception 'réservé aux admins';
     end if;
     delete from public.pack_files where pack_id = p_pack_id;
-    insert into public.pack_files (pack_id, path, url, sha1, size, kind)
-    select p_pack_id, f ->> 'path', f ->> 'url', f ->> 'sha1', (f ->> 'size')::bigint, coalesce(f ->> 'kind', 'mod')
+    insert into public.pack_files (pack_id, path, url, sha1, size, kind, parts)
+    select p_pack_id, f ->> 'path', f ->> 'url', f ->> 'sha1', (f ->> 'size')::bigint, coalesce(f ->> 'kind', 'mod'),
+           case when jsonb_typeof(f -> 'parts') = 'array' then f -> 'parts' end
     from jsonb_array_elements(p_files) as f;
     update public.packs set revision = revision + 1 where id = p_pack_id returning revision into new_revision;
     return new_revision;

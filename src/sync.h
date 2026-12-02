@@ -10,6 +10,11 @@
  * Les fichiers ajoutés à la main par le joueur ne sont jamais touchés. */
 int pack_sync(const pack *p, const char *instance_dir);
 
+/* Idem ; quick : un fichier déjà vérifié dont la taille et la date n'ont pas changé n'est pas relu (empreinte SHA1
+ * recalculée seulement pour les autres) — pour les jeux externes, dont les fichiers pèsent souvent des Go.
+ * Les fichiers découpés en morceaux (pack_file.parts) sont téléchargés morceau par morceau puis recollés. */
+int pack_sync_ex(const pack *p, const char *instance_dir, int quick);
+
 /* Révision du pack installée dans ce dossier de jeu, ou -1 si le pack n'a jamais été installé */
 int pack_installed_revision(const char *instance_dir);
 

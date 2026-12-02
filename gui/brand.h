@@ -6,6 +6,9 @@
 /* Logo : cube orange/rose sur fond sombre arrondi */
 int brand_logo(const char *path, int size);
 
+/* Icône de la barre des menus / zone de notification : cube seul, fond transparent */
+int brand_tray_icon(const char *path, int size);
+
 /* Bannière : paysage en blocs au coucher du soleil, comme le fond du launcher */
 int brand_banner(const char *path, int w, int h, unsigned seed);
 

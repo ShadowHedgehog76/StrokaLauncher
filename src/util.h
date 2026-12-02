@@ -58,6 +58,11 @@ int remove_tree(const char *path);
 int run_process(char *const argv[], const char *cwd);
 /* Idem, sortie standard et erreurs du processus écrites dans log_path (fichier remplacé) */
 int run_process_log(char *const argv[], const char *cwd, const char *log_path);
+/* Idem, avec des variables d'environnement en plus (« NOM=valeur », tableau terminé par NULL ; NULL : aucune).
+ * log_path peut être NULL (sortie non enregistrée). */
+int run_process_env(char *const argv[], const char *cwd, const char *log_path, const char *const *env);
+/* Octets aléatoires du système (jetons) */
+void random_bytes(void *buf, size_t n);
 
 int mkdir_one(const char *path);
 int move_file(const char *src, const char *dst); /* remplace la destination si elle existe */
@@ -70,7 +75,7 @@ void sys_open(const char *path_or_url);           /* ouvre un dossier / fichier 
 char *self_exe_path(void);                        /* exécutable en cours, à libérer (NULL si inconnu) */
 int spawn_detached(char *const argv[]);           /* lance sans attendre (redémarrage) */
 
-enum { PICK_FOLDER, PICK_IMAGE, PICK_JAR, PICK_AUDIO };
+enum { PICK_FOLDER, PICK_IMAGE, PICK_JAR, PICK_AUDIO, PICK_ZIP };
 char *sys_pick(int kind, const char *prompt);
 /* Choix de plusieurs fichiers (PICK_JAR, PICK_AUDIO, PICK_IMAGE) ; chemins ajoutés à out, nombre choisi (0 si annulé) */
 int sys_pick_multi(int kind, const char *prompt, strvec *out);     /* fenêtre de choix du système ; chemin à libérer, NULL si annulé */
