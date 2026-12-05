@@ -109,6 +109,19 @@ static int session_from_response(const http_resp *r, sb_session *s) {
     return 0;
 }
 
+/* Messages de Supabase Auth en français */
+static void auth_error(const http_resp *r) {
+    const char *b = r->body ? r->body : "";
+    if (strstr(b, "not confirmed")) set_error("adresse e-mail pas encore confirmée : ouvre le lien reçu par e-mail");
+    else if (strstr(b, "Invalid login credentials")) set_error("e-mail ou mot de passe incorrect");
+    else if (strstr(b, "already registered") || strstr(b, "already_exists")) set_error("un compte existe déjà avec cette adresse");
+    else if (strstr(b, "Password should be")) set_error("mot de passe trop court (6 caractères au moins)");
+    else if (strstr(b, "rate limit") || r->status == 429) set_error("trop de tentatives : réessaie dans quelques minutes");
+    else if (strstr(b, "validate email") || strstr(b, "email_address_invalid")) set_error("adresse e-mail invalide");
+    else if (strstr(b, "Signups not allowed")) set_error("les inscriptions sont fermées sur ce serveur");
+    else set_error("%s", sb_error_message(r));
+}
+
 int sb_sign_in(const char *email, const char *password, sb_session *s) {
     cJSON *b = cJSON_CreateObject();
     cJSON_AddStringToObject(b, "email", email);
@@ -121,7 +134,7 @@ int sb_sign_in(const char *email, const char *password, sb_session *s) {
     free(body);
     if (rc == 0) {
         if (r.status == 400) {
-            set_error("email ou mot de passe incorrect");
+            auth_error(&r);
             rc = -1;
         } else {
             rc = session_from_response(&r, s);
@@ -132,7 +145,56 @@ int sb_sign_in(const char *email, const char *password, sb_session *s) {
     return rc;
 }
 
-int sb_refresh(sb_session *s) {
+int sb_sign_up(const char *email, const char *password, const char *username, sb_session *s, int *confirm) {
+    *confirm = 0;
+    cJSON *b = cJSON_CreateObject();
+    cJSON_AddStringToObject(b, "email", email);
+    cJSON_AddStringToObject(b, "password", password);
+    cJSON_AddStringToObject(cJSON_AddObjectToObject(b, "data"), "username", username ? username : "");
+    char *body = cJSON_PrintUnformatted(b);
+    cJSON_Delete(b);
+    const char *extra[] = {"Content-Type: application/json", NULL};
+    http_resp r;
+    int rc = sb_request("POST", "/auth/v1/signup", NULL, extra, body, strlen(body), &r);
+    free(body);
+    if (rc == 0) {
+        cJSON *j = cJSON_Parse(r.body ? r.body : "");
+        if (r.status != 200) {
+            auth_error(&r);
+            rc = -1;
+        } else if (cJSON_GetStringValue(cJSON_GetObjectItem(j, "access_token"))) {
+            rc = session_from_response(&r, s);
+            if (rc == 0) sb_session_save(s);
+        } else {
+            *confirm = 1; /* confirmation par e-mail demandée : on se connectera ensuite */
+        }
+        cJSON_Delete(j);
+    }
+    http_resp_free(&r);
+    return rc;
+}
+
+void sb_sign_out(const char *access_token) {
+    if (!access_token || !*access_token) return;
+    http_resp r;
+    sb_request("POST", "/auth/v1/logout", access_token, NULL, "", 0, &r);
+    http_resp_free(&r);
+}
+
+int sb_rpc(const char *token, const char *fn, const cJSON *args, http_resp *r) {
+    char *path = xasprintf("/rest/v1/rpc/%s", fn);
+    char *body = args ? cJSON_PrintUnformatted(args) : xstrdup("{}");
+    const char *extra[] = {"Content-Type: application/json", NULL};
+    int rc = sb_request("POST", path, token, extra, body, strlen(body), r);
+    free(path);
+    free(body);
+    return rc;
+}
+
+int sb_refresh(sb_session *s) { return sb_refresh_status(s, NULL); }
+
+int sb_refresh_status(sb_session *s, long *http_status) {
+    if (http_status) *http_status = 0;
     cJSON *b = cJSON_CreateObject();
     cJSON_AddStringToObject(b, "refresh_token", s->refresh_token ? s->refresh_token : "");
     char *body = cJSON_PrintUnformatted(b);
@@ -141,6 +203,7 @@ int sb_refresh(sb_session *s) {
     http_resp r;
     int rc = sb_request("POST", "/auth/v1/token?grant_type=refresh_token", NULL, extra, body, strlen(body), &r);
     free(body);
+    if (rc == 0 && http_status) *http_status = r.status;
     if (rc == 0) rc = session_from_response(&r, s);
     http_resp_free(&r);
     if (rc == 0) sb_session_save(s);
@@ -169,7 +232,11 @@ int sb_is_admin(const sb_session *s) {
     return admin;
 }
 
-static char *session_path(void) { return path_join(data_dir(), "admin_session.json"); }
+static const char *g_session_file = "admin_session.json";
+
+void sb_session_set_file(const char *name) { g_session_file = name; }
+
+static char *session_path(void) { return path_join(data_dir(), g_session_file); }
 
 int sb_session_load(sb_session *s) {
     memset(s, 0, sizeof *s);

@@ -42,8 +42,17 @@ typedef struct {
     long long expires_at;
 } sb_session;
 
+/* Fichier de la session dans le dossier de données (« admin_session.json » par défaut ; le launcher : « account.json ») */
+void sb_session_set_file(const char *name);
+
 int sb_sign_in(const char *email, const char *password, sb_session *s);
+/* Inscription ; *confirm = 1 si Supabase attend la confirmation de l'adresse (pas de session tout de suite) */
+int sb_sign_up(const char *email, const char *password, const char *username, sb_session *s, int *confirm);
+void sb_sign_out(const char *access_token); /* révoque la session côté serveur (sans attendre de réponse utile) */
+/* Appel d'une fonction SQL (POST /rest/v1/rpc/<fn>) ; args : objet JSON des paramètres (NULL : aucun) */
+int sb_rpc(const char *token, const char *fn, const cJSON *args, http_resp *r);
 int sb_refresh(sb_session *s);
+int sb_refresh_status(sb_session *s, long *http_status); /* *http_status : 0 sans réponse (hors ligne), 400 session révoquée… */
 int sb_ensure_session(sb_session *s); /* rafraîchit si expiration proche */
 int sb_is_admin(const sb_session *s);
 void sb_session_free(sb_session *s);

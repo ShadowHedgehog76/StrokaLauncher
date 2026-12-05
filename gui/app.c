@@ -33,6 +33,7 @@
 #include "scenes.h"
 #include "settings.h"
 #include "skin.h"
+#include "social.h"
 #include "supabase.h"
 #include "sync.h"
 #include "tray.h"
@@ -132,6 +133,10 @@ static struct {
     char v_lv_key[96];
     int music_ready;        /* 0 en cours, 1 prête, -1 indisponible */
     char mig_name[160];
+    /* compte Stroka et amis : action en cours (fil de travail) et son résultat */
+    int soc_busy, soc_done, soc_ok, soc_kind;
+    char soc_msg[256];
+    char soc_game[64]; /* room rejointe : jeu à lancer */
 } S = {.mu = PTHREAD_MUTEX_INITIALIZER};
 
 static account g_acc;
@@ -221,6 +226,14 @@ static struct {
     float game_uninst_t; /* premier clic sur « Désinstaller » d'un jeu externe (confirmation valable 4 s) */
     char lib_query[64];
     float lib_scroll, rail_scroll;
+    /* panneau Amis (compte Stroka) */
+    int fr_open, fr_tab, fr_confirm, fr_status;
+    char fr_email[128], fr_pass[128], fr_user[24], fr_add[24];
+    float fr_scroll, fr_content;
+    char fr_rm[64]; /* ami à retirer (second clic dans les 4 s) */
+    float fr_rm_t;
+    cJSON *soc; /* copie de l'état (social.c), relue quand il change */
+    int soc_ver;
 } U;
 
 static const pack *current_pack(void) { return U.sel >= 0 && U.sel < U.packs.n ? &U.packs.v[U.sel] : NULL; }
@@ -1338,6 +1351,7 @@ static int bar_icon_button(const char *id, Rectangle r, icon_fn icon, const char
 
 /* Bulle flottante des packs : verticale, centrée à gauche, par-dessus la page */
 static void icon_plus_fn(Vector2 c, float s, Color col);
+static void icon_trash_fn(Vector2 c, float s, Color col);
 static void open_solo_pack(int edit);
 static void open_key_modal(void);
 
@@ -2232,7 +2246,220 @@ static void icon_bag_fn(Vector2 c, float s, Color col) {
     DrawRing((Vector2){c.x, top}, s * 0.15f, s * 0.15f + 2, 180, 360, 24, col); /* anse */
 }
 
-/* Profil (haut gauche) : avatar rond qui déborde de la pilule, pseudo, compte ; amis (bientôt) */
+/* ---------- amis (compte Stroka) : actions en arrière-plan ----------
+ * Le launcher parle au serveur (social.c) ; l'interface lance chaque action dans un fil et affiche son résultat. */
+
+enum { SJ_SIGNIN, SJ_SIGNUP, SJ_SIGNOUT, SJ_USERNAME, SJ_STATUS, SJ_ADD, SJ_ACCEPT, SJ_DECLINE, SJ_JOIN, SJ_DECLINE_INV, SJ_INVITE, SJ_LEAVE };
+
+typedef struct {
+    int kind;
+    char a[256], b[256], c[64];
+} soc_job;
+
+static const char *jstr(const cJSON *o, const char *k) {
+    const char *v = cJSON_GetStringValue(cJSON_GetObjectItem(o, k));
+    return v ? v : "";
+}
+
+static const char *juser(const cJSON *u) {
+    const char *d = jstr(u, "display_name");
+    return *d ? d : jstr(u, "username");
+}
+
+/* Nom d'un jeu ou pack de la bibliothèque (sinon son identifiant) */
+static const char *game_label(const char *slug) {
+    int k = find_slug(&U.packs, slug);
+    return k >= 0 ? U.packs.v[k].name : slug;
+}
+
+/* Appel simple : 0 si OK, sinon message lisible dans msg */
+static int soc_simple(const char *fn, const char *key, const char *val, char *msg, size_t n) {
+    cJSON *args = cJSON_CreateObject();
+    if (key) cJSON_AddStringToObject(args, key, val);
+    char err[32];
+    if (social_call(fn, args, NULL, err, sizeof err) != 200) {
+        snprintf(msg, n, "%s", social_error_text(err));
+        return -1;
+    }
+    social_sync_now();
+    return 0;
+}
+
+static void *soc_thread(void *arg) {
+    soc_job *j = arg;
+    char msg[256] = "", game[64] = "", err[32];
+    int ok = 1;
+    cJSON *args = NULL, *out = NULL;
+    switch (j->kind) {
+    case SJ_SIGNIN:
+        ok = social_sign_in(j->a, j->b) == 0;
+        if (!ok) snprintf(msg, sizeof msg, "%s", last_error());
+        break;
+    case SJ_SIGNUP: {
+        int confirm = 0;
+        ok = social_sign_up(j->a, j->b, j->c, &confirm) == 0;
+        snprintf(msg, sizeof msg, "%s", !ok ? last_error() : confirm ? "confirm" : "");
+    } break;
+    case SJ_SIGNOUT: social_sign_out(); break;
+    case SJ_USERNAME:
+        ok = social_set_profile(j->a, NULL) == 0;
+        if (!ok) snprintf(msg, sizeof msg, "%s", last_error());
+        break;
+    case SJ_STATUS: social_set_status(j->a); break;
+    case SJ_ADD:
+        args = cJSON_CreateObject();
+        cJSON_AddStringToObject(args, "p_username", j->a);
+        ok = social_call("friend_request", args, &out, err, sizeof err) == 200;
+        if (!ok) snprintf(msg, sizeof msg, "%s", social_error_text(err));
+        else if (strcmp(cJSON_GetStringValue(out) ? cJSON_GetStringValue(out) : "", "accepted") == 0)
+            snprintf(msg, sizeof msg, "%s et toi êtes maintenant amis", j->a);
+        else snprintf(msg, sizeof msg, "Demande d'ami envoyée à %s", j->a);
+        cJSON_Delete(out);
+        if (ok) social_sync_now();
+        break;
+    case SJ_ACCEPT: ok = soc_simple("friend_accept", "p_user", j->a, msg, sizeof msg) == 0; break;
+    case SJ_DECLINE: ok = soc_simple("friend_remove", "p_user", j->a, msg, sizeof msg) == 0; break;
+    case SJ_DECLINE_INV: ok = soc_simple("invite_decline", "p_invite", j->a, msg, sizeof msg) == 0; break;
+    case SJ_LEAVE: ok = soc_simple("room_leave", NULL, NULL, msg, sizeof msg) == 0; break;
+    case SJ_JOIN:
+        args = cJSON_CreateObject();
+        cJSON_AddStringToObject(args, "p_room", j->a);
+        ok = social_call("room_join", args, &out, err, sizeof err) == 200;
+        if (!ok) snprintf(msg, sizeof msg, "%s", social_error_text(err));
+        else snprintf(game, sizeof game, "%s", jstr(out, "game"));
+        cJSON_Delete(out);
+        if (ok) social_sync_now();
+        break;
+    case SJ_INVITE:
+        /* pas encore de room : on en ouvre une pour le jeu (celui qui tourne, sinon celui affiché) */
+        if (!social_room(NULL, 0, NULL, 0)) {
+            args = cJSON_CreateObject();
+            cJSON_AddStringToObject(args, "p_game", j->c);
+            ok = social_call("room_create", args, NULL, err, sizeof err) == 200;
+            if (!ok) snprintf(msg, sizeof msg, "%s", social_error_text(err));
+        }
+        if (ok) {
+            args = cJSON_CreateObject();
+            cJSON_AddStringToObject(args, "p_user", j->a);
+            ok = social_call("room_invite", args, NULL, err, sizeof err) == 200;
+            if (!ok) snprintf(msg, sizeof msg, "%s", social_error_text(err));
+            else snprintf(msg, sizeof msg, "Invitation envoyée à %s", j->b);
+        }
+        social_sync_now();
+        break;
+    }
+    LOCK();
+    S.soc_busy = 0;
+    S.soc_done = 1;
+    S.soc_ok = ok;
+    S.soc_kind = j->kind;
+    snprintf(S.soc_msg, sizeof S.soc_msg, "%s", msg);
+    snprintf(S.soc_game, sizeof S.soc_game, "%s", game);
+    UNLOCK();
+    free(j);
+    return NULL;
+}
+
+static int soc_start(int kind, const char *a, const char *b, const char *c) {
+    LOCK();
+    int busy = S.soc_busy;
+    if (!busy) S.soc_busy = 1;
+    UNLOCK();
+    if (busy) return -1;
+    soc_job *j = calloc(1, sizeof *j);
+    j->kind = kind;
+    snprintf(j->a, sizeof j->a, "%s", a ? a : "");
+    snprintf(j->b, sizeof j->b, "%s", b ? b : "");
+    snprintf(j->c, sizeof j->c, "%s", c ? c : "");
+    spawn(soc_thread, j);
+    return 0;
+}
+
+static int soc_busy(void) {
+    LOCK();
+    int b = S.soc_busy;
+    UNLOCK();
+    return b;
+}
+
+/* À chaque image : état relu s'il a changé, avis (demandes, invitations) et résultats des actions */
+static void handle_social(void) {
+    int v = social_version();
+    if (!U.soc || v != U.soc_ver) {
+        cJSON_Delete(U.soc);
+        U.soc = social_snapshot();
+        U.soc_ver = v;
+        const char *st = jstr(cJSON_GetObjectItem(U.soc, "me"), "status");
+        U.fr_status = strcmp(st, "busy") == 0 ? 1 : strcmp(st, "invisible") == 0 ? 2 : 0;
+    }
+    social_note n;
+    while (social_poll_note(&n)) ui_toast(n.kind == SOC_NOTE_ROOM ? 0 : 1, "%s", n.text);
+
+    LOCK();
+    int done = S.soc_done, ok = S.soc_ok, kind = S.soc_kind;
+    char msg[256], game[64];
+    snprintf(msg, sizeof msg, "%s", S.soc_msg);
+    snprintf(game, sizeof game, "%s", S.soc_game);
+    int running = S.game_running, idle = S.task == TASK_IDLE;
+    S.soc_done = 0;
+    UNLOCK();
+    if (!done) return;
+    if (!ok) {
+        ui_toast(2, "%s", msg);
+        return;
+    }
+    if (kind == SJ_SIGNIN || kind == SJ_SIGNUP) U.fr_pass[0] = '\0';
+    if (kind == SJ_SIGNUP && strcmp(msg, "confirm") == 0) {
+        U.fr_confirm = 1; /* e-mail de confirmation envoyé : on se connectera après */
+        U.fr_tab = 0;
+    } else if (kind == SJ_SIGNIN || kind == SJ_SIGNUP) {
+        U.fr_confirm = 0;
+        ui_toast(1, kind == SJ_SIGNUP ? "Compte Stroka créé" : "Connecté à ton compte Stroka");
+    } else if (kind == SJ_SIGNOUT) {
+        ui_toast(0, "Déconnecté du compte Stroka");
+    } else if (kind == SJ_ADD) {
+        U.fr_add[0] = '\0';
+        ui_toast(1, "%s", msg);
+    } else if (kind == SJ_JOIN) {
+        /* room rejointe : on lance son jeu (il la retrouve par l'API, et STROKA_ROOM) */
+        int k = find_slug(&U.packs, game);
+        if (k < 0) ui_toast(2, "Room rejointe, mais ce jeu n'est pas dans ta bibliothèque");
+        else if (running || !idle) ui_toast(1, "Room rejointe : %s", U.packs.v[k].name);
+        else {
+            select_pack(k);
+            set_page(PAGE_HOME);
+            U.fr_open = 0;
+            if (start_task(TASK_PLAY, 0) == 0) {
+                U.progress_smooth = 0;
+                ui_toast(1, "Lancement de %s pour rejoindre la room", U.packs.v[k].name);
+            }
+        }
+    } else if (msg[0]) {
+        ui_toast(1, "%s", msg);
+    }
+}
+
+/* Avatar rond (initiale) et pastille de présence */
+static void friend_avatar(const cJSON *u, Vector2 c, float r, const char *status) {
+    DrawCircleV(c, r + 2, (Color){18, 16, 30, 255});
+    draw_letter_avatar((Rectangle){c.x - r, c.y - r, 2 * r, 2 * r}, r, juser(u));
+    if (!status) return;
+    Color sc = strcmp(status, "online") == 0 ? C_OK : strcmp(status, "busy") == 0 ? (Color){255, 170, 60, 255} : C_DIM;
+    Vector2 d = {c.x + r * 0.72f, c.y + r * 0.72f};
+    DrawCircleV(d, r * 0.3f + 2.5f, (Color){20, 18, 32, 255});
+    DrawCircleV(d, r * 0.3f, sc);
+}
+
+/* « Joue à Mon Jeu · Monde 2 », « En ligne », « Hors ligne »… */
+static void friend_line(const cJSON *f, char *out, size_t n) {
+    const char *st = jstr(f, "status");
+    if (strcmp(st, "offline") == 0) snprintf(out, n, "Hors ligne");
+    else if (jstr(f, "game_name")[0])
+        snprintf(out, n, "Joue à %s%s%s", jstr(f, "game_name"), jstr(f, "state")[0] ? " · " : "", jstr(f, "state"));
+    else snprintf(out, n, "%s", strcmp(st, "busy") == 0 ? "Occupé" : "En ligne");
+}
+
+/* Profil (haut gauche) : avatar rond qui déborde de la pilule, pseudo, compte Minecraft ; amis (compte Stroka) */
 static void draw_profile(const snapshot *s) {
     int logged = s->name[0] != '\0';
     int busy = s->task != TASK_IDLE;
@@ -2275,19 +2502,49 @@ static void draw_profile(const snapshot *s) {
         if (ui_btn_released()) begin_login();
     }
 
-    /* amis : pas encore disponibles (barré) */
+    /* amis (compte Stroka) : trois amis en ligne, leur nombre, et les demandes / invitations en attente */
     DrawRectangle((int)friends_x - 10, (int)pill.y + 12, 1, (int)pill.height - 24, C_BORDER);
-    Rectangle fr = {friends_x, pill.y, 140, pill.height};
-    for (int i = 0; i < 3; i++) {
-        Vector2 c = {fr.x + 14 + i * 18, pill.y + pill.height / 2};
-        DrawCircleV(c, 13, (Color){18, 16, 30, 255});
-        DrawCircleV(c, 11, (Color){60, 60, 78, 255});
+    Rectangle fr = {friends_x - 6, pill.y + 4, 146, pill.height - 8};
+    int fhot = ui_mouse_in(fr);
+    float fh = ui_anim("friends-zone", fhot || U.fr_open ? 1.0f : 0.0f, 14);
+    if (fh > 0.01f) rrect(fr, 18, with_alpha(WHITE, 0.06f * fh));
+    const char *st = jstr(U.soc, "state");
+    int logged_soc = U.soc && strcmp(st, "logged_out") != 0;
+    const cJSON *friends = cJSON_GetObjectItem(U.soc, "friends"), *f;
+    int online = 0, shown = 0;
+    cJSON_ArrayForEach(f, friends) {
+        if (strcmp(jstr(f, "status"), "offline") == 0) continue;
+        if (shown < 3) friend_avatar(f, (Vector2){friends_x + 14 + shown * 18, pill.y + pill.height / 2}, 11, NULL), shown++;
+        online++;
     }
-    float fx = fr.x + 70;
-    text(F.semibold, "Amis", fx, pill.y + 9, 13, C_DIM);
-    strike(fx - 2, pill.y + 18, fx + measure(F.semibold, "Amis", 13).x + 2, pill.y + 18, C_DIM);
-    text(F.medium, "Bientôt", fx, pill.y + 28, 11, with_alpha(C_DIM, 0.8f));
-    hint_above("hint-friends", fr, "Les amis arrivent bientôt", 0);
+    for (int i = shown; i < 3; i++) { /* places vides */
+        Vector2 c = {friends_x + 14 + i * 18, pill.y + pill.height / 2};
+        DrawCircleV(c, 13, (Color){18, 16, 30, 255});
+        DrawCircleV(c, 11, (Color){50, 50, 66, 255});
+    }
+    float fx = friends_x + 70;
+    char fsub[48];
+    if (!supabase_configured()) snprintf(fsub, sizeof fsub, "Indisponible");
+    else if (!logged_soc) snprintf(fsub, sizeof fsub, "Se connecter");
+    else if (strcmp(st, "offline") == 0) snprintf(fsub, sizeof fsub, "Hors ligne");
+    else if (online) snprintf(fsub, sizeof fsub, "%d en ligne", online);
+    else snprintf(fsub, sizeof fsub, "%s", cJSON_GetArraySize(friends) ? "Personne en ligne" : "Ajouter");
+    text(F.semibold, "Amis", fx, pill.y + 9, 13, C_TEXT);
+    text_fit(F.medium, fsub, fx, pill.y + 28, 11, 66, online ? C_OK : logged_soc ? C_MUTED : C_ACCENT);
+    /* pastille : demandes reçues + invitations */
+    int pending = cJSON_GetArraySize(cJSON_GetObjectItem(U.soc, "incoming")) + cJSON_GetArraySize(cJSON_GetObjectItem(U.soc, "invites"));
+    if (pending) {
+        char num[8];
+        snprintf(num, sizeof num, "%d", pending > 9 ? 9 : pending);
+        Vector2 bc = {friends_x + 56, pill.y + 12};
+        DrawCircleV(bc, 9, (Color){18, 16, 30, 255});
+        DrawCircleV(bc, 7.5f, C_ERR);
+        text_center(F.bold, num, (Rectangle){bc.x - 8, bc.y - 8, 16, 16}, 11, WHITE);
+    }
+    if (fhot) {
+        ui_hand();
+        if (ui_btn_released()) U.fr_open = U.fr_open ? 0 : 2; /* 2 : ouvert à l'instant (ce clic ne le referme pas) */
+    }
 }
 
 /* Bulle du bas à gauche : Bibliothèque | boutique (bientôt, barrée) */
@@ -2559,6 +2816,315 @@ static void draw_library_sheet(float appear) {
     if (ui_btn_released() && !CheckCollisionPointRec(ui_mouse_pos(), sh) &&
         !CheckCollisionPointRec(ui_mouse_pos(), (Rectangle){0, ROW_Y, LIB_W, ROW_H}))
         U.lib_open = 0;
+}
+
+/* Panneau Amis (sous le profil) : compte Stroka, room, invitations, demandes, amis */
+static Rectangle friends_rect(void) { return (Rectangle){RAIL_X + 12, TITLE_H + 80, 430, ROW_Y - 16 - (TITLE_H + 80)}; }
+
+/* Titre de section : « EN LIGNE · 3 » */
+static float fr_section(const char *label, int n, float x, float y) {
+    char t[64];
+    if (n >= 0) snprintf(t, sizeof t, "%s · %d", label, n);
+    else snprintf(t, sizeof t, "%s", label);
+    text_sp(F.bold, t, x, y, 11, 1.2f, C_DIM);
+    return y + 24;
+}
+
+static void draw_friends_panel(float appear) {
+    Rectangle sh = friends_rect();
+    float e = ui_ease_out(appear);
+    sh.y -= (1 - e) * 14;
+    glow(sh, 24, with_alpha((Color){0, 0, 0, 255}, 0.5f * appear), 0, 30);
+    rrect(sh, 24, with_alpha((Color){16, 14, 26, 250}, appear));
+    rrect_lines(sh, 24, 1, with_alpha(C_BORDER, appear));
+    if (appear < 0.99f && !U.fr_open) return;
+
+    text(F.bold, "Amis", sh.x + 24, sh.y + 18, 22, C_TEXT);
+    if (ui_icon_button("fr-close", (Rectangle){sh.x + sh.width - 52, sh.y + 14, 36, 36}, icon_close, (Color){255, 255, 255, 18}, C_MUTED)) {
+        U.fr_open = 0;
+        return;
+    }
+    int busy = soc_busy();
+    const char *st = jstr(U.soc, "state");
+    const cJSON *me = cJSON_GetObjectItem(U.soc, "me");
+    float x = sh.x + 24, w = sh.width - 48, y = sh.y + 64;
+
+    if (!supabase_configured()) {
+        text_wrap(F.medium, "Les comptes Stroka ne sont pas disponibles dans cette version du launcher.", x, y, 13, w, 18, 3, C_MUTED);
+    } else if (!U.soc || strcmp(st, "logged_out") == 0) {
+        /* connexion / inscription */
+        text_wrap(F.medium, "Ton compte Stroka te permet de retrouver tes amis, de voir à quoi ils jouent et de les rejoindre en un clic. Il est séparé de ton compte Minecraft.",
+                  x, y, 13, w, 18, 3, C_MUTED);
+        y += 66;
+        static const char *tabs[] = {"Connexion", "Créer un compte"};
+        ui_segmented("fr-tab", (Rectangle){x, y, w, 40}, tabs, 2, &U.fr_tab);
+        y += 54;
+        int go = ui_text_input("fr-email", (Rectangle){x, y, w, 44}, U.fr_email, sizeof U.fr_email, "Adresse e-mail", 0);
+        y += 54;
+        if (U.fr_tab == 1) {
+            go |= ui_text_input("fr-user", (Rectangle){x, y, w, 44}, U.fr_user, sizeof U.fr_user, "Pseudo (lettres, chiffres, _)", 0);
+            y += 54;
+        }
+        go |= ui_text_input("fr-pass", (Rectangle){x, y, w, 44}, U.fr_pass, sizeof U.fr_pass, "Mot de passe", 1);
+        y += 58;
+        int ready = U.fr_email[0] && U.fr_pass[0] && (U.fr_tab == 0 || U.fr_user[0]) && !busy;
+        if ((ui_button("fr-go", (Rectangle){x, y, w, 46}, busy ? "Un instant…" : U.fr_tab ? "Créer mon compte" : "Se connecter", NULL, BTN_PRIMARY,
+                       ready) ||
+             go) &&
+            ready)
+            soc_start(U.fr_tab ? SJ_SIGNUP : SJ_SIGNIN, U.fr_email, U.fr_pass, U.fr_user);
+        y += 62;
+        if (U.fr_confirm)
+            text_wrap(F.semibold, "Compte créé ! Ouvre le lien reçu par e-mail pour confirmer ton adresse, puis connecte-toi ici.", x, y, 13, w,
+                      18, 3, C_OK);
+    } else if (!cJSON_IsObject(me)) {
+        /* session enregistrée, première synchronisation pas encore faite */
+        if (strcmp(st, "offline") == 0) {
+            text_wrap(F.medium, jstr(U.soc, "error"), x, y, 13, w, 18, 3, C_ERR);
+            if (ui_button("fr-out1", (Rectangle){x, y + 52, 180, 40}, "Se déconnecter", NULL, BTN_GHOST, !busy)) soc_start(SJ_SIGNOUT, NULL, NULL, NULL);
+        } else {
+            spinner((Vector2){x + 10, y + 10}, 8, ui_time, C_ACCENT);
+            text(F.medium, "Connexion à ton compte Stroka…", x + 30, y + 2, 13, C_MUTED);
+        }
+    } else if (!jstr(me, "username")[0]) {
+        /* compte sans pseudo (créé avant les amis, ou pseudo déjà pris à l'inscription) */
+        text(F.bold, "Choisis ton pseudo", x, y, 17, C_TEXT);
+        text_wrap(F.medium, "C'est lui que tes amis tapent pour t'ajouter. 3 à 20 caractères : lettres, chiffres et _.", x, y + 28, 13, w, 18, 2, C_MUTED);
+        y += 74;
+        int go = ui_text_input("fr-uname", (Rectangle){x, y, w - 132, 44}, U.fr_user, sizeof U.fr_user, "Pseudo", 0);
+        int ready = U.fr_user[0] && !busy;
+        if ((ui_button("fr-uname-go", (Rectangle){x + w - 122, y, 122, 44}, "Valider", NULL, BTN_PRIMARY, ready) || go) && ready)
+            soc_start(SJ_USERNAME, U.fr_user, NULL, NULL);
+        if (ui_button("fr-out2", (Rectangle){x, y + 60, 180, 40}, "Se déconnecter", NULL, BTN_GHOST, !busy)) soc_start(SJ_SIGNOUT, NULL, NULL, NULL);
+    } else {
+        /* connecté : moi, mon statut, puis la liste */
+        int offline = strcmp(st, "offline") == 0;
+        static const char *stn[] = {"En ligne", "Occupé", "Invisible"};
+        static const char *stv[] = {"online", "busy", "offline"};
+        friend_avatar(me, (Vector2){x + 20, y + 20}, 20, offline ? "offline" : stv[U.fr_status]);
+        text_fit(F.bold, juser(me), x + 52, y + 2, 16, w - 52 - 176, C_TEXT);
+        char handle[64];
+        snprintf(handle, sizeof handle, "@%s", jstr(me, "username"));
+        text_fit(F.medium, offline ? jstr(U.soc, "error") : handle, x + 52, y + 23, 12, w - 52 - 176, offline ? C_ERR : C_DIM);
+        int prev = U.fr_status;
+        if (ui_dropdown("fr-status", (Rectangle){x + w - 170, y, 128, 40}, stn, 3, &U.fr_status, 0, NULL) && U.fr_status != prev)
+            soc_start(SJ_STATUS, U.fr_status == 0 ? "online" : U.fr_status == 1 ? "busy" : "invisible", NULL, NULL);
+        Rectangle lo = {x + w - 34, y + 3, 34, 34};
+        if (ui_icon_button("fr-logout", lo, icon_logout, (Color){255, 255, 255, 18}, C_MUTED) && !busy) soc_start(SJ_SIGNOUT, NULL, NULL, NULL);
+        y += 54;
+        DrawRectangle((int)sh.x + 1, (int)y, (int)sh.width - 2, 1, C_BORDER);
+
+        /* liste défilante */
+        Rectangle view = {sh.x + 1, y + 1, sh.width - 2, sh.y + sh.height - y - 2};
+        int inview = ui_mouse_in(view);
+        if (inview) U.fr_scroll -= GetMouseWheelMove() * 40;
+        U.fr_scroll = fmaxf(0, fminf(U.fr_scroll, fmaxf(0, U.fr_content - view.height)));
+        BeginScissorMode((int)view.x, (int)view.y, (int)view.width, (int)view.height);
+        float cy = view.y + 16 - U.fr_scroll;
+        char id[96], line[192];
+        const char *me_id = jstr(me, "id");
+
+        /* room actuelle */
+        const cJSON *room = cJSON_GetObjectItem(U.soc, "room");
+        const char *room_id = cJSON_IsObject(room) ? jstr(room, "id") : "";
+        if (cJSON_IsObject(room)) {
+            const cJSON *members = cJSON_GetObjectItem(room, "members"), *m;
+            int nm = cJSON_GetArraySize(members);
+            float ch = 52 + nm * 32 + 54;
+            Rectangle c = {x, cy, w, ch};
+            rrect(c, 16, with_alpha(C_ACCENT, 0.10f));
+            rrect_lines(c, 16, 1, with_alpha(C_ACCENT, 0.45f));
+            icon_gamepad((Vector2){c.x + 24, c.y + 26}, 22, C_ACCENT);
+            snprintf(line, sizeof line, "Room · %s", game_label(jstr(room, "game")));
+            char code[32];
+            snprintf(code, sizeof code, "Code %s", jstr(room, "code"));
+            float cw = measure(F.semibold, code, 12).x + 22;
+            text_fit(F.bold, line, c.x + 46, c.y + 17, 15, c.width - 46 - cw - 24, C_TEXT);
+            Rectangle chip = {c.x + c.width - 14 - cw, c.y + 13, cw, 26};
+            int chot = inview && ui_mouse_in(chip);
+            rrect(chip, 13, chot ? C_PANEL_HI : C_PANEL);
+            text_center(F.semibold, code, chip, 12, C_TEXT);
+            if (chot) {
+                ui_hand();
+                if (ui_btn_released()) {
+                    SetClipboardText(jstr(room, "code"));
+                    ui_toast(1, "Code de la room copié");
+                }
+            }
+            float my = c.y + 52;
+            cJSON_ArrayForEach(m, members) {
+                friend_avatar(m, (Vector2){c.x + 28, my + 13}, 12, NULL);
+                int self = strcmp(jstr(m, "id"), me_id) == 0;
+                snprintf(line, sizeof line, "%s%s", juser(m), self ? " (toi)" : "");
+                text_fit(F.semibold, line, c.x + 50, my + 4, 14, c.width - 50 - 120, C_TEXT);
+                float tx = c.x + c.width - 16;
+                if (cJSON_IsTrue(cJSON_GetObjectItem(m, "ready"))) {
+                    tx -= measure(F.semibold, "prêt", 12).x;
+                    text(F.semibold, "prêt", tx, my + 6, 12, C_OK);
+                    tx -= 10;
+                }
+                if (cJSON_IsTrue(cJSON_GetObjectItem(m, "host"))) {
+                    tx -= measure(F.semibold, "hôte", 12).x;
+                    text(F.semibold, "hôte", tx, my + 6, 12, C_ACCENT_HI);
+                }
+                my += 32;
+            }
+            if (ui_button("fr-leave", (Rectangle){c.x + 14, c.y + ch - 46, 156, 34}, "Quitter la room", NULL, BTN_DANGER, !busy) && inview)
+                soc_start(SJ_LEAVE, NULL, NULL, NULL);
+            snprintf(line, sizeof line, "%d / %d joueurs%s", nm, (int)cJSON_GetNumberValue(cJSON_GetObjectItem(room, "max_members")),
+                     strcmp(jstr(room, "state"), "playing") == 0 ? " · en partie" : "");
+            text(F.medium, line, c.x + 184, c.y + ch - 37, 12, C_MUTED);
+            cy += ch + 14;
+        }
+
+        /* invitations reçues */
+        const cJSON *inv;
+        int k = 0;
+        cJSON_ArrayForEach(inv, cJSON_GetObjectItem(U.soc, "invites")) {
+            const cJSON *from = cJSON_GetObjectItem(inv, "from");
+            Rectangle c = {x, cy, w, 62};
+            rrect(c, 14, C_PANEL);
+            rrect_lines(c, 14, 1, with_alpha(C_ACCENT, 0.35f));
+            friend_avatar(from, (Vector2){c.x + 28, c.y + 31}, 16, NULL);
+            snprintf(line, sizeof line, "%s t'invite", juser(from));
+            text_fit(F.semibold, line, c.x + 54, c.y + 12, 14, c.width - 54 - 156, C_TEXT);
+            snprintf(line, sizeof line, "%s · %d/%d joueurs", game_label(jstr(inv, "game")), (int)cJSON_GetNumberValue(cJSON_GetObjectItem(inv, "members")),
+                     (int)cJSON_GetNumberValue(cJSON_GetObjectItem(inv, "max_members")));
+            text_fit(F.medium, line, c.x + 54, c.y + 33, 12, c.width - 54 - 156, C_MUTED);
+            snprintf(id, sizeof id, "fr-inv-join-%d", k);
+            if (ui_button(id, (Rectangle){c.x + c.width - 146, c.y + 14, 104, 34}, "Rejoindre", NULL, BTN_PRIMARY, !busy) && inview)
+                soc_start(SJ_JOIN, jstr(inv, "room"), NULL, NULL);
+            snprintf(id, sizeof id, "fr-inv-no-%d", k++);
+            if (ui_icon_button(id, (Rectangle){c.x + c.width - 36, c.y + 17, 28, 28}, icon_close, (Color){255, 255, 255, 18}, C_MUTED) && inview && !busy)
+                soc_start(SJ_DECLINE_INV, jstr(inv, "id"), NULL, NULL);
+            cy += 70;
+        }
+
+        /* demandes reçues */
+        const cJSON *rq;
+        k = 0;
+        cJSON_ArrayForEach(rq, cJSON_GetObjectItem(U.soc, "incoming")) {
+            Rectangle c = {x, cy, w, 58};
+            rrect(c, 14, C_PANEL);
+            friend_avatar(rq, (Vector2){c.x + 28, c.y + 29}, 16, NULL);
+            text_fit(F.semibold, juser(rq), c.x + 54, c.y + 11, 14, c.width - 54 - 156, C_TEXT);
+            text(F.medium, "veut être ton ami", c.x + 54, c.y + 31, 12, C_MUTED);
+            snprintf(id, sizeof id, "fr-rq-ok-%d", k);
+            if (ui_button(id, (Rectangle){c.x + c.width - 146, c.y + 12, 104, 34}, "Accepter", NULL, BTN_PRIMARY, !busy) && inview)
+                soc_start(SJ_ACCEPT, jstr(rq, "id"), NULL, NULL);
+            snprintf(id, sizeof id, "fr-rq-no-%d", k++);
+            if (ui_icon_button(id, (Rectangle){c.x + c.width - 36, c.y + 15, 28, 28}, icon_close, (Color){255, 255, 255, 18}, C_MUTED) && inview && !busy)
+                soc_start(SJ_DECLINE, jstr(rq, "id"), NULL, NULL);
+            cy += 66;
+        }
+
+        /* ajouter un ami */
+        int go = ui_text_input("fr-add", (Rectangle){x, cy, w - 114, 42}, U.fr_add, sizeof U.fr_add, "Pseudo d'un ami", 0);
+        BeginScissorMode((int)view.x, (int)view.y, (int)view.width, (int)view.height); /* le champ a refermé la découpe */
+        int can_add = U.fr_add[0] && !busy;
+        if (((ui_button("fr-add-go", (Rectangle){x + w - 104, cy, 104, 42}, "Ajouter", icon_plus_fn, BTN_GHOST, can_add) && inview) || go) && can_add)
+            soc_start(SJ_ADD, U.fr_add, NULL, NULL);
+        cy += 58;
+
+        /* jeu pour une invitation sans room : celui qui tourne, sinon celui affiché */
+        char inv_game[64] = "";
+        if (!room_id[0] && !api_running_game(inv_game, sizeof inv_game, NULL, 0, NULL, 0, NULL, 0) && current_pack())
+            snprintf(inv_game, sizeof inv_game, "%s", current_pack()->slug);
+        const cJSON *friends = cJSON_GetObjectItem(U.soc, "friends"), *f;
+        int n_on = 0, n_off = 0;
+        cJSON_ArrayForEach(f, friends) {
+            if (strcmp(jstr(f, "status"), "offline") == 0) n_off++;
+            else n_on++;
+        }
+        for (int pass = 0; pass < 2; pass++) {
+            if ((pass == 0 && !n_on) || (pass == 1 && !n_off)) continue;
+            cy = fr_section(pass == 0 ? "EN LIGNE" : "HORS LIGNE", pass == 0 ? n_on : n_off, x, cy);
+            k = 0;
+            cJSON_ArrayForEach(f, friends) {
+                int off = strcmp(jstr(f, "status"), "offline") == 0;
+                if (off != pass) continue;
+                const char *fid = jstr(f, "id");
+                Rectangle r = {x - 8, cy, w + 16, 52};
+                snprintf(id, sizeof id, "fr-row-%s", fid);
+                int hot = inview && ui_mouse_in(r);
+                float h = ui_anim(id, hot ? 1.0f : 0.0f, 16);
+                if (h > 0.01f) rrect(r, 14, with_alpha(WHITE, 0.05f * h));
+                friend_avatar(f, (Vector2){x + 18, cy + 26}, 17, jstr(f, "status"));
+                /* boutons (de droite à gauche) : retirer (au survol), rejoindre, inviter */
+                float bx = x + w;
+                int armed = strcmp(U.fr_rm, fid) == 0 && ui_time - U.fr_rm_t < 4;
+                if (hot || armed) {
+                    Rectangle tb = armed ? (Rectangle){bx - 78, cy + 10, 78, 32} : (Rectangle){bx - 30, cy + 12, 28, 28};
+                    int th = ui_mouse_in(tb);
+                    rrect(tb, 10, with_alpha(C_ERR, armed ? 0.25f : 0.08f + 0.15f * th));
+                    if (armed) text_center(F.semibold, "Retirer ?", tb, 12, C_ERR);
+                    else icon_trash_fn((Vector2){tb.x + 14, tb.y + 14}, 16, mix(C_MUTED, C_ERR, th ? 1.0f : 0.4f));
+                    if (th) {
+                        ui_hand();
+                        if (ui_btn_released() && !busy) {
+                            if (armed) {
+                                U.fr_rm[0] = '\0';
+                                soc_start(SJ_DECLINE, fid, NULL, NULL);
+                            } else {
+                                snprintf(U.fr_rm, sizeof U.fr_rm, "%s", fid);
+                                U.fr_rm_t = ui_time;
+                            }
+                        }
+                    }
+                    bx = tb.x - 8;
+                }
+                const cJSON *froom = cJSON_GetObjectItem(f, "room");
+                if (!off && cJSON_IsTrue(cJSON_GetObjectItem(froom, "joinable"))) {
+                    snprintf(id, sizeof id, "fr-join-%s", fid);
+                    if (ui_button(id, (Rectangle){bx - 100, cy + 10, 100, 32}, "Rejoindre", NULL, BTN_PRIMARY, !busy) && inview)
+                        soc_start(SJ_JOIN, jstr(froom, "id"), NULL, NULL);
+                    bx -= 108;
+                } else if (!off && (room_id[0] || inv_game[0]) && strcmp(jstr(froom, "id"), room_id) != 0) {
+                    snprintf(id, sizeof id, "fr-inv-%s", fid);
+                    if (ui_button(id, (Rectangle){bx - 84, cy + 10, 84, 32}, "Inviter", NULL, BTN_GHOST, !busy) && inview)
+                        soc_start(SJ_INVITE, fid, juser(f), inv_game);
+                    bx -= 92;
+                }
+                text_fit(F.semibold, juser(f), x + 46, cy + 8, 14, bx - x - 52, off ? C_MUTED : C_TEXT);
+                friend_line(f, line, sizeof line);
+                text_fit(F.medium, line, x + 46, cy + 28, 12, bx - x - 52, jstr(f, "game_name")[0] && !off ? C_ACCENT_HI : C_DIM);
+                cy += 56;
+                k++;
+            }
+            cy += 8;
+        }
+
+        /* demandes envoyées */
+        const cJSON *outg = cJSON_GetObjectItem(U.soc, "outgoing");
+        if (cJSON_GetArraySize(outg)) {
+            cy = fr_section("DEMANDES ENVOYÉES", cJSON_GetArraySize(outg), x, cy);
+            k = 0;
+            cJSON_ArrayForEach(rq, outg) {
+                friend_avatar(rq, (Vector2){x + 18, cy + 22}, 14, NULL);
+                text_fit(F.semibold, juser(rq), x + 42, cy + 6, 14, w - 42 - 110, C_MUTED);
+                text(F.medium, "en attente", x + 42, cy + 25, 11, C_DIM);
+                snprintf(id, sizeof id, "fr-out-%d", k++);
+                if (ui_button(id, (Rectangle){x + w - 96, cy + 6, 96, 32}, "Annuler", NULL, BTN_GHOST, !busy) && inview)
+                    soc_start(SJ_DECLINE, jstr(rq, "id"), NULL, NULL);
+                cy += 48;
+            }
+        }
+        if (!cJSON_GetArraySize(friends) && !cJSON_GetArraySize(outg) && !cJSON_GetArraySize(cJSON_GetObjectItem(U.soc, "incoming")))
+            text_wrap(F.medium, "Pas encore d'amis : tape le pseudo Stroka d'un ami ci-dessus pour lui envoyer une demande.", x, cy, 13, w, 18, 3,
+                      C_DIM);
+        U.fr_content = cy + U.fr_scroll - view.y + 24;
+        EndScissorMode();
+        if (U.fr_content > view.height) { /* barre de défilement */
+            float bh = fmaxf(30, view.height * view.height / U.fr_content);
+            float by = view.y + (view.height - bh) * (U.fr_scroll / (U.fr_content - view.height));
+            rrect((Rectangle){sh.x + sh.width - 7, by + 4, 3, bh - 8}, 2, with_alpha(WHITE, 0.15f));
+        }
+    }
+
+    /* clic hors du panneau ou Échap : fermeture (pas le clic qui vient de l'ouvrir) */
+    if (U.fr_open == 2) U.fr_open = 1;
+    else if ((ui_btn_released() && !CheckCollisionPointRec(ui_mouse_pos(), sh) && ui_top_layer == 1) || (IsKeyPressed(KEY_ESCAPE) && !ui_any_focus()))
+        U.fr_open = 0;
 }
 
 static void draw_home(const snapshot *s, float oy) {
@@ -4902,6 +5468,8 @@ int main(int argc, char **argv) {
     if (U.cfg.lan_share && !getenv("STROKA_SCREENSHOT")) p2p_start();
     /* API locale pour les jeux externes et les mods (voir docs/API.md) */
     if (!getenv("STROKA_SCREENSHOT") || (getenv("STROKA_PAGE") && strcmp(getenv("STROKA_PAGE"), "play") == 0)) api_start();
+    /* compte Stroka : amis, présence et rooms (synchronisés avec le serveur, transmis aux jeux par l'API) */
+    if (!getenv("STROKA_SCREENSHOT") || getenv("STROKA_SOCIAL")) social_start();
     /* copie portable (Téléchargements, image disque, AppImage) : proposer l'installation */
     if (!U.cfg.install_dismissed && !getenv("STROKA_SCREENSHOT") && install_available(U.inst_target, sizeof U.inst_target))
         U.inst_open = 1;
@@ -4987,6 +5555,8 @@ int main(int argc, char **argv) {
         take_packs();
         take_mod_meta();
         handle_task_results();
+        handle_social();
+        social_set_foreground(!g_hidden && !IsWindowMinimized());
         /* packs actualisés tout seuls : toutes les 30 secondes, et dès que la fenêtre revient au premier plan */
         int focused = IsWindowFocused();
         static int was_focused = 1;
@@ -5034,8 +5604,9 @@ int main(int argc, char **argv) {
             dev_page = NULL;
         }
         if (dev_page && current_pack() && U.packs_state != 0 &&
-            (!strcmp(dev_page, "library") || !strcmp(dev_page, "playmenu") || !strcmp(dev_page, "plusmenu"))) {
+            (!strcmp(dev_page, "library") || !strcmp(dev_page, "friends") || !strcmp(dev_page, "playmenu") || !strcmp(dev_page, "plusmenu"))) {
             if (!strcmp(dev_page, "library")) U.lib_open = 1; /* captures : panneau et menus de l'accueil */
+            else if (!strcmp(dev_page, "friends")) U.fr_open = 1;
             else U.menu_open = !strcmp(dev_page, "playmenu") ? 1 : 2;
             dev_page = NULL;
         }
@@ -5062,6 +5633,11 @@ int main(int argc, char **argv) {
         while (api_poll_ui(&am)) {
             if (am.type == API_UI_SHOW) {
                 window_show();
+                if (strcmp(am.text, "friends") == 0) { /* le jeu ouvre la liste d'amis */
+                    set_page(PAGE_HOME);
+                    U.lib_open = U.menu_open = 0;
+                    U.fr_open = 1;
+                }
             } else {
                 int k = find_slug(&U.packs, am.game);
                 if (k >= 0) ui_toast(am.kind, "%s : %s", U.packs.v[k].name, am.text);
@@ -5079,7 +5655,7 @@ int main(int argc, char **argv) {
         update_accent();
         update_key_refresh();
         ui_begin_frame(U.login_open || U.um_open || U.mig_open || U.sp_open || U.key_open || U.players_open || U.inst_open || U.uninst_open ||
-                       CR.open || U.lib_open || U.menu_open);
+                       CR.open || U.lib_open || U.menu_open || U.fr_open);
         BeginDrawing();
         ClearBackground(C_BG);
         /* fond animé : thème du pack affiché (l'ancien pack tant que son fond n'est pas sorti) */
@@ -5119,9 +5695,11 @@ int main(int argc, char **argv) {
         if (!U.login_open && (U.players_open || pl_appear > 0.02f)) draw_players_modal(&s, pl_appear);
         float key_appear = ui_anim("key-modal", U.key_open ? 1.0f : 0.0f, 12);
         if (!U.login_open && (U.key_open || key_appear > 0.02f)) draw_key_modal(key_appear);
-        if (U.page != PAGE_HOME) U.lib_open = 0, U.menu_open = 0;
+        if (U.page != PAGE_HOME) U.lib_open = 0, U.menu_open = 0, U.fr_open = 0;
         float lib_appear = ui_anim("lib-sheet", U.lib_open ? 1.0f : 0.0f, 12);
         if (!U.login_open && (U.lib_open || lib_appear > 0.02f)) draw_library_sheet(lib_appear);
+        float fr_appear = ui_anim("fr-sheet", U.fr_open ? 1.0f : 0.0f, 12);
+        if (!U.login_open && (U.fr_open || fr_appear > 0.02f)) draw_friends_panel(fr_appear);
         if (!U.login_open) draw_menus(&s);
         if (U.menu_open && IsKeyPressed(KEY_ESCAPE)) U.menu_open = 0;
         float cr_appear = ui_anim("crash-modal", CR.open ? 1.0f : 0.0f, 12);
@@ -5141,6 +5719,7 @@ int main(int argc, char **argv) {
     LOCK();
     S.cancel = 1;
     UNLOCK();
+    social_stop(); /* hors ligne pour les amis, room quittée */
     api_stop();
     tray_shutdown();
     unload_gfx();

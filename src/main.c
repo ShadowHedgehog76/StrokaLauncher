@@ -11,6 +11,7 @@
 #include "http.h"
 #include "pack.h"
 #include "settings.h"
+#include "social.h"
 #include "util.h"
 
 static int do_login(account *acc) {
@@ -33,6 +34,7 @@ static int do_play(account *acc, const pack *p, const pack_list *all) {
         api_set_packs(all);
         api_set_selected(p->slug);
     }
+    social_start(); /* présence et room du compte Stroka pendant la partie */
     settings st;
     settings_load(&st);
     launch_opts o = {st.ram_mb, st.join_server, 0, 0};
@@ -99,6 +101,7 @@ static int do_api(account *acc) {
         api_set_packs(&packs);
         if (packs.n) api_set_selected(packs.v[0].slug);
     }
+    social_start(); /* compte Stroka enregistré (stroka-cli account login) : amis et rooms pour les jeux */
     printf("\n  API locale du launcher : %s\n", api_url());
     printf("  Jeton développeur      : %s\n", api_dev_token());
     printf("  (aussi dans %s/api.json)\n\n", data_dir());
@@ -114,10 +117,66 @@ static int do_api(account *acc) {
             else printf("  [le jeu%s%s demande d'afficher le launcher]\n", m.game[0] ? " " : "", m.game);
             fflush(stdout);
         }
+        social_note sn;
+        while (social_poll_note(&sn)) {
+            printf("  [Stroka] %s\n", sn.text);
+            fflush(stdout);
+        }
         sleep_ms(200);
     }
+    social_stop();
     printf("\n  API arrêtée.\n");
     packs_free(&packs);
+    return 0;
+}
+
+/* Compte Stroka : stroka-cli account [login <e-mail> | signup <e-mail> <pseudo> | logout]
+ * Le mot de passe se lit sur l'entrée standard (une ligne). */
+static int read_password(char *out, size_t n) {
+    printf("  Mot de passe : ");
+    fflush(stdout);
+    if (!fgets(out, (int)n, stdin)) return -1;
+    out[strcspn(out, "\r\n")] = '\0';
+    return out[0] ? 0 : -1;
+}
+
+static int do_account(int argc, char **argv) {
+    social_start();
+    char pw[256];
+    if (argc > 3 && strcmp(argv[2], "login") == 0) {
+        if (read_password(pw, sizeof pw) != 0 || social_sign_in(argv[3], pw) != 0) {
+            printf("  \033[31mConnexion impossible : %s\033[0m\n", last_error());
+            return 1;
+        }
+    } else if (argc > 4 && strcmp(argv[2], "signup") == 0) {
+        int confirm = 0;
+        if (read_password(pw, sizeof pw) != 0 || social_sign_up(argv[3], pw, argv[4], &confirm) != 0) {
+            printf("  \033[31mInscription impossible : %s\033[0m\n", last_error());
+            return 1;
+        }
+        if (confirm) {
+            printf("  Compte créé : ouvre le lien reçu par e-mail, puis « %s account login %s ».\n", argv[0], argv[3]);
+            return 0;
+        }
+    } else if (argc > 2 && strcmp(argv[2], "logout") == 0) {
+        social_sign_out();
+        printf("  Déconnecté du compte Stroka.\n");
+        return 0;
+    } else if (argc > 2) {
+        printf("Usage : %s account [login <e-mail> | signup <e-mail> <pseudo> | logout]\n", argv[0]);
+        return 1;
+    }
+    social_sync_now();
+    cJSON *st = social_snapshot();
+    const cJSON *me = cJSON_GetObjectItem(st, "me");
+    const char *state = cJSON_GetStringValue(cJSON_GetObjectItem(st, "state"));
+    if (strcmp(state, "logged_out") == 0) printf("  Pas de compte Stroka connecté.\n");
+    else if (!cJSON_IsObject(me)) printf("  Compte Stroka : %s (%s)\n", cJSON_GetStringValue(cJSON_GetObjectItem(st, "email")),
+                                         cJSON_GetStringValue(cJSON_GetObjectItem(st, "error")));
+    else
+        printf("  Compte Stroka : %s (%s) · %d ami(s) · %s\n", cJSON_GetStringValue(cJSON_GetObjectItem(me, "username")) ?: "pseudo à choisir",
+               cJSON_GetStringValue(cJSON_GetObjectItem(st, "email")), cJSON_GetArraySize(cJSON_GetObjectItem(st, "friends")), state);
+    cJSON_Delete(st);
     return 0;
 }
 
@@ -133,8 +192,10 @@ int main(int argc, char **argv) {
         auth_logout();
     } else if (argc > 1 && strcmp(argv[1], "api") == 0) {
         rc = do_api(&acc);
+    } else if (argc > 1 && strcmp(argv[1], "account") == 0) {
+        rc = do_account(argc, argv);
     } else if (argc > 1 && strcmp(argv[1], "packs") != 0 && strcmp(argv[1], "play") != 0) {
-        printf("Usage : %s [packs | play <pack> | login | logout | api]\n", argv[0]);
+        printf("Usage : %s [packs | play <pack> | login | logout | api | account]\n", argv[0]);
         rc = 1;
     } else {
         pack_list packs;
@@ -148,6 +209,7 @@ int main(int argc, char **argv) {
                 const pack *p = find_pack(&packs, argv[2]);
                 if (!p) printf("  Pack « %s » introuvable.\n", argv[2]);
                 rc = p && do_play(&acc, p, &packs) == 0 ? 0 : 1;
+                social_stop();
             } else {
                 print_packs(&packs);
                 if (argc == 1 && packs.n > 0) {

@@ -276,7 +276,7 @@ int remove_tree(const char *path) {
 
 /* ---------- erreurs ---------- */
 
-static char g_error[1024];
+static _Thread_local char g_error[1024]; /* propre à chaque fil : une synchronisation en arrière-plan n'efface pas l'erreur d'un autre */
 
 void set_error(const char *fmt, ...) {
     va_list ap;

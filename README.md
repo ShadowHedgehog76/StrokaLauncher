@@ -60,7 +60,10 @@ l'AppImage — l'archive `.tar.gz` ouvre simplement la page de téléchargement)
 
 
 Configuration : copie `supabase.env.example` en `supabase.env` (URL du projet et clé **publishable**,
-jamais la clé `service_role` / `sb_secret_…`). Le schéma de la base est dans `supabase/schema.sql`.
+jamais la clé `service_role` / `sb_secret_…`). Le schéma de la base est dans `supabase/schema.sql` : à relancer
+en entier dans l'éditeur SQL de Supabase après une mise à jour (il peut être rejoué sans rien perdre). Comptes
+Stroka : *Authentication → Sign In / Providers → Email* activé ; avec « Confirm email », le joueur doit ouvrir
+le lien reçu avant de se connecter.
 
 ## Côté joueur
 
@@ -87,7 +90,7 @@ jamais la clé `service_role` / `sb_secret_…`). Le schéma de la base est dans
   centre (titre, description, cartes Mods / Mémoire / Joueurs), et en bas la bulle **Bibliothèque**, la
   barre d'infos (loader, versions, état, ou progression) et le bouton **Jouer ▾** (le menu ▾ : Mods,
   Réglages, Dossier, Modifier le pack, Joueurs en ligne, Importer). La Bibliothèque montre tous les packs
-  (recherche, filtres Tous / Minecraft / Jeux / Solo). Boutique, actus et amis : affichés barrés, pour plus tard.
+  (recherche, filtres Tous / Minecraft / Jeux / Solo). Boutique et actus : affichés barrés, pour plus tard.
 - **Packs solo** : page d'édition façon admin (**+** du rail, ou « Modifier le pack » du menu ▾) — onglet
   *Général* (nom, description, icône, loader et versions, fond animé avec aperçus) et onglet *Mods*
   (recherche Modrinth filtrée sur la version du pack, `.jar`, liste filtrable avec icônes). Enregistrés sur
@@ -153,6 +156,17 @@ jamais la clé `service_role` / `sb_secret_…`). Le schéma de la base est dans
   y lit le joueur, son skin, ses mises à jour, garde des données, affiche un statut sous « <jeu> est lancé »
   et des notifications dans le launcher, et reçoit des événements. Kits : Godot 4 (`sdk/godot/`) et Java pour
   les mods (`sdk/minecraft/`). `stroka-cli api` démarre l'API seule pour développer.
+- **Compte Stroka et amis** : bouton **Amis** à droite du profil (avatars des amis en ligne, pastille rouge
+  pour les demandes et invitations). Le panneau permet de créer un compte Stroka (e-mail, mot de passe,
+  pseudo) ou de s'y connecter — séparé du compte Microsoft —, de choisir son statut (En ligne, Occupé,
+  Invisible), d'ajouter un ami par son pseudo, d'accepter ou refuser les demandes, et montre chaque ami avec
+  son jeu et son statut de partie. **Inviter** crée une room pour le jeu lancé (sinon le pack affiché) et y
+  invite l'ami ; **Rejoindre** (invitation reçue, ou room ouverte d'un ami) lance le jeu et y entre. La room
+  en cours s'affiche en haut du panneau (membres, hôte, prêts, code à copier, Quitter). Tout passe par
+  Supabase (fonctions `stroka_*` de `supabase/schema.sql`) : le launcher se synchronise toutes les 2 s dans
+  une room, 5 s quand un jeu tourne ou que la fenêtre est visible, 15 s sinon. Les jeux y accèdent par l'API
+  locale (amis, rooms, invitations, messages : `docs/API.md`) sans jamais voir la session. En terminal :
+  `stroka-cli account [login <e-mail> | signup <e-mail> <pseudo> | logout]` (mot de passe lu sur l'entrée).
 - **Arrière-plan** : fermer la fenêtre la range dans la barre des menus (macOS) ou la zone de notification
   (Windows, Linux) ; le launcher reste ouvert pour les jeux (API) et les mises à jour, sans rien dessiner ni
   jouer de musique. Un clic sur l'icône : **Ouvrir Stroka** / **Fermer Stroka**. Sur macOS, l'icône du Dock
@@ -170,6 +184,7 @@ jamais la clé `service_role` / `sb_secret_…`). Le schéma de la base est dans
 | `…/minecraft/` | partagé : versions, bibliothèques, ressources, Java |
 | `…/instances/<pack>/` | dossier de jeu d'un pack : `mods/`, `config/`, `saves/`… |
 | `…/account.json` | jetons Microsoft (lisibles par l'utilisateur seul) |
+| `…/stroka_account.json` | session du compte Stroka (amis, rooms ; lisible par l'utilisateur seul) |
 | `…/config.json`, `…/packs_cache.json` | réglages, liste des packs pour le mode hors ligne |
 | `…/user_mods.json`, `…/user-mods/` | mods ajoutés par le joueur (liste, `.jar` importés) |
 | `…/local_packs.json` | packs solo créés par le joueur |
@@ -182,7 +197,7 @@ jamais la clé `service_role` / `sb_secret_…`). Le schéma de la base est dans
 (+ `STROKA_SHOT_FRAME`), `STROKA_SCRIPT="60:x,y;90:x,y"` (clics simulés pour les tests d'interface) et
 `STROKA_JVM_ARGS` (arguments Java supplémentaires au lancement du jeu), `STROKA_UPDATE_API` (autre source
 pour la vérification des mises à jour, ex : `file:///…/latest.json`), `STROKA_UM_SEARCH=…` (recherche
-pré-remplie dans « Mes mods », pour les captures), `STROKA_PAGE=import|solo|soloedit|soloedit-mods|key|players|mymods|install` (fenêtres et pages ouvertes pour les captures), `STROKA_SCROLL=…` (Réglages défilés).
+pré-remplie dans « Mes mods », pour les captures), `STROKA_PAGE=import|solo|soloedit|soloedit-mods|key|players|mymods|install|friends` (fenêtres et pages ouvertes pour les captures), `STROKA_SCROLL=…` (Réglages défilés), `STROKA_SOCIAL=1` (compte Stroka et amis actifs pendant une capture).
 
 
 ## Code
@@ -191,7 +206,8 @@ pré-remplie dans « Mes mods », pour les captures), `STROKA_PAGE=import|solo|s
 | --- | --- |
 | `gui/app.c` | interface du launcher |
 | `gui/tray.c`, `gui/tray_macos.m` | icône de la zone de notification (Windows, Linux) et de la barre des menus (macOS) |
-| `src/api.c` | API locale pour les jeux et les mods (HTTP sur 127.0.0.1, jetons par partie, stockage, événements) |
+| `src/api.c` | API locale pour les jeux et les mods (HTTP sur 127.0.0.1, jetons par partie, stockage, événements, amis et rooms) |
+| `src/social.c` | compte Stroka : session, synchronisation avec Supabase (présence, amis, invitations, room, messages) |
 | `src/extgame.c` | jeux externes : installation par système, programme à lancer, lancement |
 | `sdk/godot/`, `sdk/minecraft/` | kits de l'API pour Godot 4 et Java (mods Minecraft) |
 | `gui/brand.c` | visuels de la marque rendus en PNG (logo, bannière, boutons, titre) |

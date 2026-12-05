@@ -23,16 +23,30 @@ signal games_changed()
 signal installed(info: Dictionary)
 ## Le launcher se ferme (l'API ne répondra plus)
 signal launcher_closed()
+## Compte Stroka connecté, déconnecté ou modifié (pseudo, statut) : même contenu que get_account()
+signal account_changed(account: Dictionary)
+## Liste d'amis modifiée (présence, jeu en cours, demandes) : {friends, incoming, outgoing}
+signal friends_changed(friends: Dictionary)
+## Un joueur demande à devenir ami : {id, username, display_name, since}
+signal friend_request_received(from: Dictionary)
+## Un ami invite le joueur dans une room de CE jeu : même contenu qu'un élément de get_invites()
+signal invite_received(invite: Dictionary)
+## La room du joueur dans ce jeu a changé (null : plus de room). joined / left : identifiants des joueurs arrivés / partis
+signal room_changed(room: Variant, joined: Array, left: Array)
+## Message reçu dans la room : {id, from: {id, username, display_name}, to, text, data, at}
+signal room_message_received(message: Dictionary)
 ## Tout événement, y compris ceux des versions futures du launcher
 signal event_received(type: String, data: Dictionary)
 
-const SDK_VERSION := "1.0.0"
+const SDK_VERSION := "1.1.0"
 const API_VERSION := 1
 
 ## Écoute les événements du launcher dès le démarrage (signaux ci-dessus)
 var listen_events := true
 ## Dernière erreur (texte) d'un appel qui a échoué
 var last_error := ""
+## Code de cette erreur (« not_logged_in », « room_full », « not_friend »… voir docs/API.md)
+var last_error_code := ""
 
 var _url := ""
 var _token := ""
@@ -161,6 +175,158 @@ func show_launcher() -> bool:
 	return await _call("POST", "/v1/launcher/show", {}) != null
 
 
+## Ouvre la liste d'amis du launcher (connexion au compte Stroka, ajout d'amis…)
+func open_friends() -> bool:
+	return await _call("POST", "/v1/launcher/show", {"page": "friends"}) != null
+
+
+# ---------- compte Stroka et amis ----------
+# Le launcher garde la session et parle au serveur : le jeu ne voit jamais l'e-mail ni le mot de passe.
+# Sans compte Stroka connecté, ces fonctions rendent null / false (last_error : « not_logged_in ») : proposer open_friends().
+
+## {logged_in, id, username, display_name, status, online} (id… seulement si logged_in ; online : serveur joignable)
+func get_account() -> Variant:
+	return await _call("GET", "/v1/account")
+
+
+## {friends: [...], incoming: [...], outgoing: [...]}. Un ami : {id, username, display_name, status (online, busy,
+## offline), game, game_name, state, details, room: {id, game, members, max_members, joinable} ou null}
+func get_friends() -> Variant:
+	return await _call("GET", "/v1/friends")
+
+
+## Amis en ligne (statut online ou busy)
+func get_online_friends() -> Array:
+	var res = await get_friends()
+	if not res is Dictionary:
+		return []
+	return res.get("friends", []).filter(func(f): return f.get("status", "offline") != "offline")
+
+
+## Demande d'ami par pseudo : "sent" (envoyée) ou "accepted" (il nous avait déjà demandé : amis), null si erreur
+func send_friend_request(username: String) -> Variant:
+	var res = await _call("POST", "/v1/friends/request", {"username": username})
+	return res.get("result") if res is Dictionary else null
+
+
+func accept_friend(user_id: String) -> bool:
+	return await _call("POST", "/v1/friends/accept", {"id": user_id}) != null
+
+
+## Refuse une demande reçue ou annule une demande envoyée
+func decline_friend(user_id: String) -> bool:
+	return await _call("POST", "/v1/friends/decline", {"id": user_id}) != null
+
+
+func remove_friend(user_id: String) -> bool:
+	return await _call("DELETE", "/v1/friends/" + user_id) != null
+
+
+# ---------- rooms (groupe de joueurs de CE jeu) ----------
+# Une room appartient à un jeu ; un joueur est dans une room au plus. Elle se quitte quand le jeu se ferme.
+# Room : {id, code, game, host, is_host, join, max_members, state, data, members: [{id, username, display_name,
+# host, ready, data, joined_at}]}. data (room : 16 Ko, joueur : 4 Ko) : ce que le jeu veut partager (carte, adresse
+# du serveur de jeu, équipe…), fusionné au premier niveau (une clé à null est retirée).
+
+## Room du joueur dans ce jeu, null sans room
+func get_room() -> Variant:
+	var res = await _call("GET", "/v1/room")
+	return res.get("room") if res is Dictionary else null
+
+
+## Le jeu a été lancé pour rejoindre une room (invitation acceptée dans le launcher) : son identifiant, sinon ""
+func get_launch_room_id() -> String:
+	return OS.get_environment("STROKA_ROOM")
+
+
+## Crée une room (quitte l'actuelle). options : {join: "friends" (défaut) | "invite" | "code" | "closed",
+## max_members: 2 à 64 (8), data: {...}}
+func create_room(options := {}) -> Variant:
+	var res = await _call("POST", "/v1/room", options)
+	return res.get("room") if res is Dictionary else null
+
+
+func join_room(room_id: String) -> Variant:
+	var res = await _call("POST", "/v1/room/join", {"id": room_id})
+	return res.get("room") if res is Dictionary else null
+
+
+## Rejoint avec le code à 6 caractères affiché dans la room (« K7M2QX »)
+func join_room_by_code(code: String) -> Variant:
+	var res = await _call("POST", "/v1/room/join", {"code": code})
+	return res.get("room") if res is Dictionary else null
+
+
+func leave_room() -> bool:
+	return await _call("POST", "/v1/room/leave", {}) != null
+
+
+## Hôte seulement : {join, max_members, state: "lobby" | "playing", data: {...}}
+func update_room(changes: Dictionary) -> Variant:
+	var res = await _call("PATCH", "/v1/room", changes)
+	return res.get("room") if res is Dictionary else null
+
+
+## Ma place dans la room : {ready: bool, data: {...}}
+func set_room_member(changes: Dictionary) -> Variant:
+	var res = await _call("PATCH", "/v1/room/me", changes)
+	return res.get("room") if res is Dictionary else null
+
+
+func set_ready(ready: bool) -> Variant:
+	return await set_room_member({"ready": ready})
+
+
+## Invite un ami dans la room (crée-la d'abord avec create_room) : identifiant de l'invitation, null si erreur
+func invite_friend(user_id: String) -> Variant:
+	var res = await _call("POST", "/v1/room/invite", {"id": user_id})
+	return res.get("invite") if res is Dictionary else null
+
+
+## Hôte seulement
+func kick_member(user_id: String) -> bool:
+	return await _call("POST", "/v1/room/kick", {"id": user_id}) != null
+
+
+## Hôte seulement : donne le rôle d'hôte à un autre membre
+func transfer_host(user_id: String) -> bool:
+	return await _call("POST", "/v1/room/host", {"id": user_id}) != null
+
+
+## Message à la room (to : identifiant d'un membre pour un message privé). text : 500 caractères ; data : 4 Ko.
+## 20 messages par 10 secondes. Pour un jeu en temps réel, les messages servent à se trouver, pas à jouer.
+func send_room_message(text: String, data: Variant = null, to := "") -> Variant:
+	var body := {"text": text}
+	if data != null:
+		body["data"] = data
+	if to != "":
+		body["to"] = to
+	var res = await _call("POST", "/v1/room/messages", body)
+	return res.get("id") if res is Dictionary else null
+
+
+## Messages reçus après since : {messages: [...], next}. Plus simple : le signal room_message_received.
+func get_room_messages(since := 0) -> Variant:
+	return await _call("GET", "/v1/room/messages?since=%d" % since)
+
+
+## Invitations reçues pour ce jeu : [{id, room, game, from: {id, username, display_name}, members, max_members,
+## created_at, expires_at}]
+func get_invites() -> Array:
+	var res = await _call("GET", "/v1/invites")
+	return res.get("invites", []) if res is Dictionary else []
+
+
+## Accepte une invitation : la room rejointe, null si erreur (room pleine, expirée…)
+func accept_invite(invite_id: String) -> Variant:
+	var res = await _call("POST", "/v1/invites/%s/accept" % invite_id, {})
+	return res.get("room") if res is Dictionary else null
+
+
+func decline_invite(invite_id: String) -> bool:
+	return await _call("POST", "/v1/invites/%s/decline" % invite_id, {}) != null
+
+
 # ---------- stockage (gardé par le launcher, propre à ce jeu et à cet ordinateur) ----------
 
 ## Valeur JSON enregistrée sous key, default si elle n'existe pas
@@ -219,6 +385,18 @@ func _dispatch(type: String, data: Dictionary) -> void:
 			games_changed.emit()
 		"installed":
 			installed.emit(data)
+		"account":
+			account_changed.emit(data)
+		"friends":
+			friends_changed.emit(data)
+		"friend.request":
+			friend_request_received.emit(data.get("from", {}) if data.get("from") is Dictionary else {})
+		"invite":
+			invite_received.emit(data)
+		"room":
+			room_changed.emit(data.get("room"), data.get("joined", []), data.get("left", []))
+		"room.message":
+			room_message_received.emit(data)
 		"shutdown":
 			_available = false  # jetons caducs : un launcher relancé en donnera d'autres
 			launcher_closed.emit()
@@ -228,12 +406,14 @@ func _dispatch(type: String, data: Dictionary) -> void:
 
 ## Réponse JSON (Dictionary) ou null en cas d'erreur (voir last_error)
 func _call(method: String, path: String, body: Variant = null) -> Variant:
+	last_error_code = ""
 	var res = await _request(method, path, JSON.stringify(body) if body != null else "")
 	if res.is_empty():
 		return null
 	if res.code < 200 or res.code >= 300:
 		var err = res.json.get("error", {}) if res.json is Dictionary else {}
 		last_error = "%s (%d)" % [err.get("message", "erreur") if err is Dictionary else "erreur", res.code]
+		last_error_code = str(err.get("code", "")) if err is Dictionary else ""
 		return null
 	return res.json if res.json != null else {}
 
@@ -248,7 +428,8 @@ func _request(method: String, path: String, body: String, timeout := 8.0) -> Dic
 	var http := HTTPRequest.new()
 	http.timeout = timeout
 	add_child(http)
-	var methods := {"GET": HTTPClient.METHOD_GET, "POST": HTTPClient.METHOD_POST, "PUT": HTTPClient.METHOD_PUT, "DELETE": HTTPClient.METHOD_DELETE}
+	var methods := {"GET": HTTPClient.METHOD_GET, "POST": HTTPClient.METHOD_POST, "PUT": HTTPClient.METHOD_PUT,
+			"PATCH": HTTPClient.METHOD_PATCH, "DELETE": HTTPClient.METHOD_DELETE}
 	var headers := PackedStringArray(["Authorization: Bearer " + _token, "Content-Type: application/json", "Accept: application/json"])
 	var err := http.request(_url + path, headers, methods.get(method, HTTPClient.METHOD_GET), body)
 	if err != OK:

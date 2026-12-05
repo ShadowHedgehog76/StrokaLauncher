@@ -42,7 +42,7 @@ import java.util.function.Supplier;
  * Référence complète : docs/API.md du dépôt StrokaLauncher.
  */
 public final class StrokaApi {
-    public static final String SDK_VERSION = "1.0.0";
+    public static final String SDK_VERSION = "1.1.0";
     public static final int API_VERSION = 1;
 
     /** Genre de notification affichée dans le launcher */
@@ -59,7 +59,8 @@ public final class StrokaApi {
     /** Événement du launcher (voir {@link #listen(Listener)}) */
     public interface Listener {
         /**
-         * @param type « player », « update », « games », « installed », « shutdown » (d'autres pourront s'ajouter)
+         * @param type « player », « update », « games », « installed », « shutdown », « account », « friends »,
+         *             « friend.request », « invite », « room », « room.message » (d'autres pourront s'ajouter)
          * @param data contenu de l'événement (jamais null)
          */
         void onEvent(String type, JsonObject data);
@@ -198,6 +199,153 @@ public final class StrokaApi {
         return async(() -> call("POST", "/v1/launcher/show", new JsonObject()) != null);
     }
 
+    /** Ouvre la liste d'amis du launcher (connexion au compte Stroka, ajout d'amis…) */
+    public static CompletableFuture<Boolean> openFriends() {
+        JsonObject b = new JsonObject();
+        b.addProperty("page", "friends");
+        return async(() -> call("POST", "/v1/launcher/show", b) != null);
+    }
+
+    // ---------- compte Stroka et amis (bloquant) ----------
+    // Le launcher garde la session et parle au serveur : le mod ne voit jamais l'e-mail ni le mot de passe.
+    // Sans compte Stroka connecté, ces appels rendent null / false et lastErrorCode() vaut « not_logged_in ».
+
+    /** {logged_in, id, username, display_name, status, online} — id… seulement si logged_in */
+    public static JsonObject account() {
+        return object(call("GET", "/v1/account", null));
+    }
+
+    /**
+     * {friends, incoming, outgoing}. Un ami : {id, username, display_name, status (online, busy, offline), game,
+     * game_name, state, details, room: {id, game, members, max_members, joinable} ou null}
+     */
+    public static JsonObject friends() {
+        return object(call("GET", "/v1/friends", null));
+    }
+
+    /** Demande d'ami par pseudo : « sent », « accepted » (il nous avait déjà demandé), null si erreur */
+    public static String sendFriendRequest(String username) {
+        JsonObject b = new JsonObject();
+        b.addProperty("username", username);
+        return str(object(call("POST", "/v1/friends/request", b)), "result");
+    }
+
+    public static boolean acceptFriend(String userId) {
+        return call("POST", "/v1/friends/accept", idBody(userId)) != null;
+    }
+
+    /** Refuse une demande reçue ou annule une demande envoyée */
+    public static boolean declineFriend(String userId) {
+        return call("POST", "/v1/friends/decline", idBody(userId)) != null;
+    }
+
+    public static boolean removeFriend(String userId) {
+        return call("DELETE", "/v1/friends/" + enc(userId), null) != null;
+    }
+
+    // ---------- rooms (groupe de joueurs de CE pack / jeu ; bloquant) ----------
+    // Room : {id, code, game, host, is_host, join, max_members, state, data, members: [{id, username, display_name,
+    // host, ready, data, joined_at}]}. La room se quitte quand le jeu se ferme.
+
+    /** Room du joueur dans ce pack / jeu, null sans room */
+    public static JsonObject room() {
+        return obj(object(call("GET", "/v1/room", null)), "room");
+    }
+
+    /** Le jeu a été lancé pour rejoindre une room (invitation acceptée dans le launcher) : son identifiant, sinon null */
+    public static String launchRoomId() {
+        String id = System.getenv("STROKA_ROOM");
+        return id != null && !id.isEmpty() ? id : null;
+    }
+
+    /**
+     * Crée une room (quitte l'actuelle). options : {join: "friends" (défaut) | "invite" | "code" | "closed",
+     * max_members: 2 à 64 (8), data: {...}} ; null : réglages par défaut
+     */
+    public static JsonObject createRoom(JsonObject options) {
+        return obj(object(call("POST", "/v1/room", options != null ? options : new JsonObject())), "room");
+    }
+
+    public static JsonObject joinRoom(String roomId) {
+        return obj(object(call("POST", "/v1/room/join", idBody(roomId))), "room");
+    }
+
+    /** Rejoint avec le code à 6 caractères de la room (« K7M2QX ») */
+    public static JsonObject joinRoomByCode(String code) {
+        JsonObject b = new JsonObject();
+        b.addProperty("code", code);
+        return obj(object(call("POST", "/v1/room/join", b)), "room");
+    }
+
+    public static boolean leaveRoom() {
+        return call("POST", "/v1/room/leave", new JsonObject()) != null;
+    }
+
+    /** Hôte seulement : {join, max_members, state: "lobby" | "playing", data: {...}} (data fusionné, clé à null retirée) */
+    public static JsonObject updateRoom(JsonObject changes) {
+        return obj(object(call("PATCH", "/v1/room", changes)), "room");
+    }
+
+    /** Ma place dans la room : {ready: bool, data: {...}} */
+    public static JsonObject setRoomMember(JsonObject changes) {
+        return obj(object(call("PATCH", "/v1/room/me", changes)), "room");
+    }
+
+    public static JsonObject setReady(boolean ready) {
+        JsonObject b = new JsonObject();
+        b.addProperty("ready", ready);
+        return setRoomMember(b);
+    }
+
+    /** Invite un ami dans la room (à créer d'abord) : identifiant de l'invitation, null si erreur */
+    public static String inviteFriend(String userId) {
+        return str(object(call("POST", "/v1/room/invite", idBody(userId))), "invite");
+    }
+
+    /** Hôte seulement */
+    public static boolean kickMember(String userId) {
+        return call("POST", "/v1/room/kick", idBody(userId)) != null;
+    }
+
+    /** Hôte seulement : donne le rôle d'hôte à un autre membre */
+    public static boolean transferHost(String userId) {
+        return call("POST", "/v1/room/host", idBody(userId)) != null;
+    }
+
+    /** Message à la room (to : un membre pour un message privé, sinon null). text : 500 caractères ; data : 4 Ko ou null */
+    public static boolean sendRoomMessage(String text, JsonElement data, String to) {
+        JsonObject b = new JsonObject();
+        b.addProperty("text", text != null ? text : "");
+        if (data != null) b.add("data", data);
+        if (to != null) b.addProperty("to", to);
+        return call("POST", "/v1/room/messages", b) != null;
+    }
+
+    /** Invitations reçues pour ce pack / jeu : [{id, room, game, from: {id, username, display_name}, members, …}] */
+    public static JsonArray invites() {
+        JsonObject o = object(call("GET", "/v1/invites", null));
+        return o != null && o.has("invites") ? o.getAsJsonArray("invites") : new JsonArray();
+    }
+
+    /** Accepte une invitation : la room rejointe, null si erreur (room pleine, expirée…) */
+    public static JsonObject acceptInvite(String inviteId) {
+        return obj(object(call("POST", "/v1/invites/" + enc(inviteId) + "/accept", new JsonObject())), "room");
+    }
+
+    public static boolean declineInvite(String inviteId) {
+        return call("POST", "/v1/invites/" + enc(inviteId) + "/decline", new JsonObject()) != null;
+    }
+
+    /** Code de la dernière erreur de ce fil (« not_logged_in », « room_full »… voir docs/API.md), "" sinon */
+    public static String lastErrorCode() {
+        return LAST_ERROR.get()[0];
+    }
+
+    /** Message lisible (français) de la dernière erreur de ce fil */
+    public static String lastError() {
+        return LAST_ERROR.get()[1];
+    }
+
     // ---------- stockage (gardé par le launcher, propre au pack / jeu et à cet ordinateur ; bloquant) ----------
 
     /** Valeur enregistrée sous key, null si elle n'existe pas. Clé : 1 à 64 caractères a-z A-Z 0-9 - _ . */
@@ -280,10 +428,25 @@ public final class StrokaApi {
         }
     }
 
-    /** Réponse JSON d'un appel réussi (2xx) ; null en cas d'erreur ou sans launcher */
+    private static final ThreadLocal<String[]> LAST_ERROR = ThreadLocal.withInitial(() -> new String[] {"", ""});
+
+    /** Réponse JSON d'un appel réussi (2xx) ; null en cas d'erreur ou sans launcher (voir lastErrorCode()) */
     private static JsonElement call(String method, String path, JsonElement body) {
-        Response r = request(method, path, body, 5000);
-        if (r == null || r.status < 200 || r.status >= 300) return null;
+        String[] err = LAST_ERROR.get();
+        err[0] = err[1] = "";
+        Response r = request(method, path, body, 8000);
+        if (r == null) {
+            err[0] = "unavailable";
+            err[1] = "launcher Stroka absent ou injoignable";
+            return null;
+        }
+        if (r.status < 200 || r.status >= 300) {
+            JsonObject o = object(r.json());
+            JsonObject e = o != null && o.has("error") && o.get("error").isJsonObject() ? o.getAsJsonObject("error") : null;
+            err[0] = e != null && e.has("code") ? e.get("code").getAsString() : "http_" + r.status;
+            err[1] = e != null && e.has("message") ? e.get("message").getAsString() : "erreur " + r.status;
+            return null;
+        }
         JsonElement j = r.json();
         return j != null ? j : new JsonObject();
     }
@@ -295,7 +458,12 @@ public final class StrokaApi {
             String g = gameId();
             if (dev && !g.isEmpty()) path += (path.contains("?") ? "&" : "?") + "game=" + enc(g);
             c = (HttpURLConnection) new URL(url + path).openConnection();
-            c.setRequestMethod(method);
+            if ("PATCH".equals(method)) { // HttpURLConnection ne connaît pas PATCH : le launcher accepte cet en-tête
+                c.setRequestMethod("POST");
+                c.setRequestProperty("X-HTTP-Method-Override", "PATCH");
+            } else {
+                c.setRequestMethod(method);
+            }
             c.setConnectTimeout(2000);
             c.setReadTimeout(readTimeout);
             c.setUseCaches(false);
@@ -337,6 +505,20 @@ public final class StrokaApi {
 
     private static JsonObject object(JsonElement e) {
         return e != null && e.isJsonObject() ? e.getAsJsonObject() : null;
+    }
+
+    private static JsonObject obj(JsonObject o, String key) {
+        return o != null && o.has(key) && o.get(key).isJsonObject() ? o.getAsJsonObject(key) : null;
+    }
+
+    private static String str(JsonObject o, String key) {
+        return o != null && o.has(key) && o.get(key).isJsonPrimitive() ? o.get(key).getAsString() : null;
+    }
+
+    private static JsonObject idBody(String id) {
+        JsonObject b = new JsonObject();
+        b.addProperty("id", id);
+        return b;
     }
 
     private static String enc(String s) {

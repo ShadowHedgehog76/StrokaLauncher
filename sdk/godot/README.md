@@ -1,7 +1,8 @@
 # Kit Stroka pour Godot 4
 
 Relie un jeu Godot 4 au launcher Stroka : compte et skin du joueur, statut affiché dans le launcher,
-notifications, mises à jour, stockage, événements. Référence de l'API : `docs/API.md`.
+notifications, mises à jour, stockage, événements, et jeu entre amis (compte Stroka, amis, rooms,
+invitations, messages). Référence de l'API : `docs/API.md`.
 
 ## Installation
 
@@ -54,6 +55,62 @@ func _on_niveau_termine() -> void:
 	Stroka.notify("Niveau terminé !", "success")
 ```
 
+## Jouer avec ses amis
+
+Le joueur se connecte à son **compte Stroka** dans le launcher (bouton **Amis**). Le jeu ne voit ni son e-mail
+ni sa session : il demande au launcher, qui parle au serveur. Une **room** regroupe les joueurs d'une partie ;
+le jeu y range ce qu'ils doivent partager (`data` : carte, mode, adresse du serveur de jeu…).
+
+```gdscript
+func _ready() -> void:
+	Stroka.room_changed.connect(_on_room)
+	Stroka.invite_received.connect(_on_invitation)
+	Stroka.room_message_received.connect(func(m): $Chat.add_line("%s : %s" % [m.from.display_name, m.text]))
+	if Stroka.get_launch_room_id() != "":  # invitation acceptée dans le launcher : on arrive dans la room
+		_on_room(await Stroka.get_room(), [], [])
+
+
+# liste d'amis du jeu
+func _remplir_amis() -> void:
+	var compte = await Stroka.get_account()
+	if not compte or not compte.logged_in:
+		$BoutonCompte.show()  # appelle Stroka.open_friends()
+		return
+	for ami in await Stroka.get_online_friends():
+		$Amis.add_friend(ami.id, ami.display_name, ami.game_name, ami.room != null and ami.room.joinable)
+
+
+func _on_inviter(ami_id: String) -> void:
+	if await Stroka.get_room() == null:
+		await Stroka.create_room({"max_members": 4, "data": {"carte": "volcan"}})
+	await Stroka.invite_friend(ami_id)
+
+
+func _on_invitation(inv: Dictionary) -> void:
+	$Popup.ask("%s t'invite" % inv.from.display_name, func(): await Stroka.accept_invite(inv.id))
+
+
+func _on_room(room, joined: Array, left: Array) -> void:
+	if room == null:
+		$Lobby.hide()
+		return
+	$Lobby.show_members(room.members)  # {id, display_name, host, ready, data}
+	if room.state == "playing" and not room.is_host:
+		_rejoindre_partie(room.data.serveur)  # l'hôte a lancé la partie
+
+
+func _on_bouton_pret(pret: bool) -> void:
+	await Stroka.set_ready(pret)
+
+
+func _on_lancer() -> void:  # hôte
+	Stroka.update_room({"state": "playing", "data": {"serveur": "%s:7777" % mon_ip}})
+```
+
+Les erreurs se lisent dans `Stroka.last_error_code` (`"not_logged_in"`, `"room_full"`, `"not_friend"`…) et
+`Stroka.last_error` (phrase prête à afficher). Les messages de room passent par le serveur (une à deux
+secondes) : ils servent à s'organiser, pas à synchroniser la partie en temps réel.
+
 ## Référence
 
 | Fonction | Résultat |
@@ -73,10 +130,25 @@ func _on_niveau_termine() -> void:
 | `notify(message, genre)` | notification (`"info"`, `"success"`, `"error"`) |
 | `show_launcher()` | ramène le launcher au premier plan |
 | `await storage_get(clé, défaut)`, `storage_set(clé, valeur)`, `storage_delete(clé)`, `storage_keys()` | stockage du jeu (64 Ko par valeur, 1 Mo en tout) |
-| `last_error` | texte de la dernière erreur |
+| `open_friends()` | ouvre la liste d'amis du launcher (connexion au compte Stroka) |
+| `await get_account()` | `{logged_in, id, username, display_name, status, online}` |
+| `await get_friends()`, `get_online_friends()` | `{friends, incoming, outgoing}` ; amis en ligne |
+| `await send_friend_request(pseudo)` | `"sent"` ou `"accepted"` |
+| `accept_friend(id)`, `decline_friend(id)`, `remove_friend(id)` | demandes et amis |
+| `await get_room()`, `get_launch_room_id()` | room du joueur dans ce jeu ; room donnée au lancement |
+| `await create_room(options)` | `{join, max_members, data}` → la room |
+| `join_room(id)`, `join_room_by_code(code)`, `leave_room()` | entrer, sortir |
+| `update_room(changements)` | hôte : `{join, max_members, state, data}` |
+| `set_room_member(changements)`, `set_ready(bool)` | ma place : `{ready, data}` |
+| `invite_friend(id)`, `kick_member(id)`, `transfer_host(id)` | inviter ; hôte : exclure, passer la main |
+| `send_room_message(texte, data, à)`, `get_room_messages(depuis)` | messages de la room |
+| `await get_invites()`, `accept_invite(id)`, `decline_invite(id)` | invitations reçues pour ce jeu |
+| `last_error`, `last_error_code` | texte et code de la dernière erreur |
 
 Signaux : `player_changed(player)`, `update_available(info)` (ce jeu seulement), `games_changed()`,
-`installed(info)`, `launcher_closed()`, et `event_received(type, data)` pour tous les événements, y compris
+`installed(info)`, `launcher_closed()`, `account_changed(account)`, `friends_changed(friends)`,
+`friend_request_received(from)`, `invite_received(invite)`, `room_changed(room, joined, left)` (`room` null :
+plus de room), `room_message_received(message)`, et `event_received(type, data)` pour tous les événements, y compris
 ceux des versions futures. Les événements sont écoutés dès le démarrage (`Stroka.listen_events = false`
 dans un script chargé avant pour s'en passer).
 

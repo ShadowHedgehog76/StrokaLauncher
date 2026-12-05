@@ -30,6 +30,7 @@ typedef int sock_t;
 
 #include "../third_party/cjson/cJSON.h"
 #include "config.h"
+#include "social.h"
 #include "sync.h"
 
 #define MAX_CLIENTS 32
@@ -61,8 +62,9 @@ typedef struct {
 
 typedef struct {
     long long id;
-    char type[16];
-    char *data; /* JSON */
+    char type[24];
+    char game[64]; /* jeu concerné ("" : tous) : les événements d'une room ne vont qu'au jeu de cette room */
+    char *data;    /* JSON */
 } event;
 
 static struct {
@@ -99,20 +101,32 @@ static int same_token(const char *a, const char *b) {
     return la == 64 && d == 0;
 }
 
-/* événement pour les jeux en attente (verrou tenu). data : JSON (copié) */
-static void push_event_locked(const char *type, const char *data) {
+/* événement pour les jeux en attente (verrou tenu). data : JSON (copié) ; game : jeu concerné (NULL : tous) */
+static void push_event_game_locked(const char *type, const char *game, const char *data) {
     event *e = &A.events[(A.last_event) % MAX_EVENTS];
     free(e->data);
     e->id = ++A.last_event;
     snprintf(e->type, sizeof e->type, "%s", type);
+    snprintf(e->game, sizeof e->game, "%s", game ? game : "");
     e->data = xstrdup(data ? data : "{}");
     pthread_cond_broadcast(&A.cv);
 }
+
+static void push_event_locked(const char *type, const char *data) { push_event_game_locked(type, NULL, data); }
 
 static void push_event(const char *type, cJSON *data) {
     char *s = data ? cJSON_PrintUnformatted(data) : NULL;
     pthread_mutex_lock(&A.mu);
     push_event_locked(type, s);
+    pthread_mutex_unlock(&A.mu);
+    free(s);
+    cJSON_Delete(data);
+}
+
+void api_social_event(const char *type, const char *game, cJSON *data) {
+    char *s = data ? cJSON_PrintUnformatted(data) : NULL;
+    pthread_mutex_lock(&A.mu);
+    if (A.running) push_event_game_locked(type, game && *game ? game : NULL, s);
     pthread_mutex_unlock(&A.mu);
     free(s);
     cJSON_Delete(data);
@@ -155,6 +169,43 @@ void api_presence(const char *slug, char *state, size_t n, char *details, size_t
         snprintf(details, m, "%s", s->details);
     }
     pthread_mutex_unlock(&A.mu);
+}
+
+int api_running_game(char *slug, size_t n, char *name, size_t nn, char *state, size_t sn, char *details, size_t dn) {
+    pthread_mutex_lock(&A.mu);
+    const session *best = NULL;
+    for (int i = 0; i < MAX_SESSIONS; i++)
+        if (A.sessions[i].used && (!best || A.sessions[i].opened >= best->opened)) best = &A.sessions[i];
+    if (best) {
+        if (slug && n) snprintf(slug, n, "%s", best->slug);
+        if (state && sn) snprintf(state, sn, "%s", best->state);
+        if (details && dn) snprintf(details, dn, "%s", best->details);
+        if (name && nn) {
+            const cJSON *g;
+            snprintf(name, nn, "%s", best->slug);
+            cJSON_ArrayForEach(g, A.games) {
+                const char *gs = cJSON_GetStringValue(cJSON_GetObjectItem(g, "slug"));
+                if (gs && strcmp(gs, best->slug) == 0) snprintf(name, nn, "%s", cJSON_GetStringValue(cJSON_GetObjectItem(g, "name")));
+            }
+        }
+    }
+    pthread_mutex_unlock(&A.mu);
+    return best != NULL;
+}
+
+int api_game_name(const char *slug, char *out, size_t n) {
+    int found = 0;
+    pthread_mutex_lock(&A.mu);
+    const cJSON *g;
+    cJSON_ArrayForEach(g, A.games) {
+        const char *gs = cJSON_GetStringValue(cJSON_GetObjectItem(g, "slug"));
+        if (gs && slug && strcmp(gs, slug) == 0) {
+            snprintf(out, n, "%s", cJSON_GetStringValue(cJSON_GetObjectItem(g, "name")));
+            found = 1;
+        }
+    }
+    pthread_mutex_unlock(&A.mu);
+    return found ? 0 : -1;
 }
 
 const char *api_url(void) { return A.running ? A.url : ""; }
@@ -351,10 +402,18 @@ int api_session_open(const pack *p, char *token, size_t n) {
 
 void api_session_close(const char *token) {
     if (!token || !*token) return;
+    char slug[64] = "";
     pthread_mutex_lock(&A.mu);
     for (int i = 0; i < MAX_SESSIONS; i++)
-        if (A.sessions[i].used && strcmp(A.sessions[i].token, token) == 0) memset(&A.sessions[i], 0, sizeof A.sessions[i]);
+        if (A.sessions[i].used && strcmp(A.sessions[i].token, token) == 0) {
+            snprintf(slug, sizeof slug, "%s", A.sessions[i].slug);
+            memset(&A.sessions[i], 0, sizeof A.sessions[i]);
+        }
+    int still = 0; /* une autre partie du même jeu continue */
+    for (int i = 0; i < MAX_SESSIONS; i++)
+        if (A.sessions[i].used && strcmp(A.sessions[i].slug, slug) == 0) still = 1;
     pthread_mutex_unlock(&A.mu);
+    if (slug[0] && !still) social_game_closed(slug); /* la room suit la partie : le jeu fermé, on la quitte */
 }
 
 void api_session_env(const char *token, const pack *p, const char *game_dir, strvec *out) {
@@ -365,6 +424,8 @@ void api_session_env(const char *token, const pack *p, const char *game_dir, str
     sv_push_owned(out, xasprintf("STROKA_GAME=%s", p->slug));
     if (game_dir) sv_push_owned(out, xasprintf("STROKA_GAME_DIR=%s", game_dir));
     sv_push_owned(out, xasprintf("STROKA_LAUNCHER_VERSION=%s", LAUNCHER_VERSION));
+    char room[64], game[64]; /* lancé pour rejoindre une room (invitation acceptée dans le launcher) */
+    if (social_room(room, sizeof room, game, sizeof game) && strcmp(game, p->slug) == 0) sv_push_owned(out, xasprintf("STROKA_ROOM=%s", room));
 }
 
 /* ---------- requêtes ---------- */
@@ -396,7 +457,8 @@ static int send_all(sock_t s, const char *p, size_t n) {
 static void send_raw(req *r, int status, const char *ctype, const void *body, size_t len) {
     const char *reason = status == 200 ? "OK" : status == 204 ? "No Content" : status == 400 ? "Bad Request" : status == 401 ? "Unauthorized"
                        : status == 403 ? "Forbidden" : status == 404 ? "Not Found" : status == 405 ? "Method Not Allowed"
-                       : status == 413 ? "Payload Too Large" : "Internal Server Error";
+                       : status == 409 ? "Conflict" : status == 413 ? "Payload Too Large" : status == 429 ? "Too Many Requests"
+                       : status == 502 ? "Bad Gateway" : "Internal Server Error";
     char h[320];
     snprintf(h, sizeof h,
              "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %zu\r\nCache-Control: no-store\r\nConnection: close\r\n"
@@ -516,7 +578,8 @@ static void h_info(req *r) {
     cJSON_AddStringToObject(j, "language", "fr");
     cJSON_AddStringToObject(j, "game", r->slug);
     cJSON_AddBoolToObject(j, "dev", r->dev);
-    static const char *caps[] = {"player", "skin", "game", "games", "update", "presence", "notify", "launcher.show", "storage", "events"};
+    static const char *caps[] = {"player", "skin", "game", "games", "update", "presence", "notify", "launcher.show", "storage", "events",
+                                 "account", "friends", "rooms", "invites"};
     cJSON *c = cJSON_AddArrayToObject(j, "capabilities");
     for (size_t i = 0; i < sizeof caps / sizeof caps[0]; i++) cJSON_AddItemToArray(c, cJSON_CreateString(caps[i]));
     send_json(r, 200, j);
@@ -729,25 +792,316 @@ static void h_events(req *r) {
     struct timespec until;
     clock_gettime(CLOCK_REALTIME, &until);
     until.tv_sec += timeout;
-    while (A.last_event <= since && A.running) {
-        if (pthread_cond_timedwait(&A.cv, &A.mu, &until) != 0) break;
-    }
     cJSON *j = cJSON_CreateObject(), *arr = cJSON_AddArrayToObject(j, "events");
-    long long first = A.last_event - MAX_EVENTS + 1;
-    if (since + 1 > first) first = since + 1;
-    for (long long id = first; id <= A.last_event; id++) {
-        const event *e = &A.events[(id - 1) % MAX_EVENTS];
-        if (e->id != id) continue;
-        cJSON *o = cJSON_CreateObject();
-        cJSON_AddNumberToObject(o, "id", (double)e->id);
-        cJSON_AddStringToObject(o, "type", e->type);
-        cJSON *d = cJSON_Parse(e->data);
-        cJSON_AddItemToObject(o, "data", d ? d : cJSON_CreateObject());
-        cJSON_AddItemToArray(arr, o);
+    for (;;) {
+        /* événements pour tous les jeux, et ceux de ce jeu (rooms, invitations) */
+        long long first = A.last_event - MAX_EVENTS + 1;
+        if (since + 1 > first) first = since + 1;
+        for (long long id = first; id <= A.last_event; id++) {
+            const event *e = &A.events[(id - 1) % MAX_EVENTS];
+            if (e->id != id || (e->game[0] && strcmp(e->game, r->slug) != 0)) continue;
+            cJSON *o = cJSON_CreateObject();
+            cJSON_AddNumberToObject(o, "id", (double)e->id);
+            cJSON_AddStringToObject(o, "type", e->type);
+            cJSON *d = cJSON_Parse(e->data);
+            cJSON_AddItemToObject(o, "data", d ? d : cJSON_CreateObject());
+            cJSON_AddItemToArray(arr, o);
+        }
+        since = A.last_event;
+        if (cJSON_GetArraySize(arr) > 0 || !A.running) break;
+        int timed_out = 0;
+        while (A.last_event <= since && A.running && !timed_out)
+            timed_out = pthread_cond_timedwait(&A.cv, &A.mu, &until) != 0;
+        if (timed_out && A.last_event <= since) break;
     }
     cJSON_AddNumberToObject(j, "next", (double)A.last_event);
     pthread_mutex_unlock(&A.mu);
     send_json(r, 200, j);
+}
+
+/* ---------- compte Stroka, amis et rooms ----------
+ * Le launcher fait tout le lien avec le serveur (social.c) : le jeu ne voit ni la session ni l'e-mail du joueur.
+ * Une room appartient à un jeu : chaque jeu ne voit et ne modifie que la sienne. */
+
+static void send_social_error(req *r, int status, const char *code) { send_error(r, status, code, social_error_text(code)); }
+
+static int uuid_ok(const char *s) {
+    if (strlen(s) != 36) return 0;
+    for (int i = 0; i < 36; i++) {
+        int dash = i == 8 || i == 13 || i == 18 || i == 23;
+        if (dash ? s[i] != '-' : !((s[i] >= '0' && s[i] <= '9') || (s[i] >= 'a' && s[i] <= 'f') || (s[i] >= 'A' && s[i] <= 'F'))) return 0;
+    }
+    return 1;
+}
+
+static int logged_in(req *r) {
+    if (social_state() != SOC_LOGGED_OUT) return 1;
+    send_social_error(r, 401, "not_logged_in");
+    return 0;
+}
+
+/* Corps JSON objet (NULL : erreur déjà envoyée) ; un corps vide vaut {} */
+static cJSON *body_object(req *r) {
+    if (!r->body_len) return cJSON_CreateObject();
+    cJSON *j = parse_body(r);
+    if (cJSON_IsObject(j)) return j;
+    cJSON_Delete(j);
+    send_error(r, 400, "bad_json", "corps attendu : un objet JSON");
+    return NULL;
+}
+
+/* {"id": "<uuid>"} du corps, dans out ; 0 si absent (erreur envoyée) */
+static int body_uuid(req *r, const cJSON *b, const char *key, char *out, size_t n) {
+    const char *v = cJSON_GetStringValue(cJSON_GetObjectItem(b, key));
+    if (!v || !uuid_ok(v)) {
+        char msg[96];
+        snprintf(msg, sizeof msg, "corps attendu : {\"%s\": \"<identifiant>\"}", key);
+        send_error(r, 400, "bad_json", msg);
+        return 0;
+    }
+    snprintf(out, n, "%s", v);
+    return 1;
+}
+
+static int game_ok(req *r) {
+    if (slug_ok(r->slug)) return 1;
+    send_error(r, 400, "no_game", "aucun jeu : précise ?game=<identifiant>");
+    return 0;
+}
+
+/* La room du joueur, si c'est celle de ce jeu (copie à libérer), NULL sinon */
+static cJSON *my_room(req *r) {
+    cJSON *snap = social_snapshot();
+    cJSON *room = cJSON_DetachItemFromObject(snap, "room");
+    cJSON_Delete(snap);
+    if (cJSON_IsObject(room) && strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(room, "game")) ?: "", r->slug) == 0) return room;
+    cJSON_Delete(room);
+    return NULL;
+}
+
+/* La room de ce jeu doit exister (sinon 404 envoyé) */
+static int need_room(req *r) {
+    cJSON *room = my_room(r);
+    int ok = room != NULL;
+    cJSON_Delete(room);
+    if (!ok) send_social_error(r, 404, "room_not_found");
+    return ok;
+}
+
+/* Appel au serveur puis réponse : {"<key>": résultat} (key NULL : {"ok": true}) */
+static void call_reply(req *r, const char *fn, cJSON *args, const char *key) {
+    cJSON *out = NULL;
+    char err[32];
+    int st = social_call(fn, args, &out, err, sizeof err);
+    if (st != 200) {
+        cJSON_Delete(out);
+        send_social_error(r, st, err);
+        return;
+    }
+    social_sync_now(); /* état local à jour (et événements) avant de répondre */
+    cJSON *j = cJSON_CreateObject();
+    if (key) cJSON_AddItemToObject(j, key, out ? out : cJSON_CreateNull());
+    else {
+        cJSON_Delete(out);
+        cJSON_AddBoolToObject(j, "ok", 1);
+    }
+    send_json(r, 200, j);
+}
+
+static void h_account(req *r) {
+    cJSON *snap = social_snapshot();
+    const cJSON *me = cJSON_GetObjectItem(snap, "me");
+    const char *state = cJSON_GetStringValue(cJSON_GetObjectItem(snap, "state"));
+    cJSON *j = cJSON_CreateObject();
+    int logged = strcmp(state, "logged_out") != 0 && cJSON_IsObject(me);
+    cJSON_AddBoolToObject(j, "logged_in", logged);
+    if (logged) {
+        const cJSON *u = cJSON_GetObjectItem(me, "username");
+        cJSON_AddStringToObject(j, "id", cJSON_GetStringValue(cJSON_GetObjectItem(me, "id")));
+        cJSON_AddItemToObject(j, "username", cJSON_IsString(u) ? cJSON_CreateString(u->valuestring) : cJSON_CreateNull());
+        cJSON_AddItemToObject(j, "display_name", cJSON_Duplicate(cJSON_GetObjectItem(me, "display_name"), 1));
+        cJSON_AddItemToObject(j, "status", cJSON_Duplicate(cJSON_GetObjectItem(me, "status"), 1));
+        cJSON_AddBoolToObject(j, "online", strcmp(state, "online") == 0);
+    }
+    cJSON_Delete(snap);
+    send_json(r, 200, j);
+}
+
+static void h_friends(req *r) {
+    if (!logged_in(r)) return;
+    social_sync_if_older(2000); /* le jeu lit : état de moins de 2 s */
+    cJSON *snap = social_snapshot(), *j = cJSON_CreateObject();
+    cJSON_AddItemToObject(j, "friends", cJSON_DetachItemFromObject(snap, "friends"));
+    cJSON_AddItemToObject(j, "incoming", cJSON_DetachItemFromObject(snap, "incoming"));
+    cJSON_AddItemToObject(j, "outgoing", cJSON_DetachItemFromObject(snap, "outgoing"));
+    cJSON_Delete(snap);
+    send_json(r, 200, j);
+}
+
+/* POST /v1/friends/request|accept|decline, DELETE /v1/friends/<id> */
+static void h_friend_action(req *r, const char *action) {
+    if (!logged_in(r)) return;
+    char id[64];
+    cJSON *args = cJSON_CreateObject();
+    if (strcmp(r->method, "DELETE") == 0) {
+        if (!uuid_ok(action)) {
+            cJSON_Delete(args);
+            send_social_error(r, 404, "user_not_found");
+            return;
+        }
+        cJSON_AddStringToObject(args, "p_user", action);
+        call_reply(r, "friend_remove", args, NULL);
+        return;
+    }
+    cJSON *b = body_object(r);
+    if (!b) {
+        cJSON_Delete(args);
+        return;
+    }
+    if (strcmp(action, "request") == 0) {
+        const char *name = cJSON_GetStringValue(cJSON_GetObjectItem(b, "username"));
+        if (name && *name) cJSON_AddStringToObject(args, "p_username", name);
+        else if (body_uuid(r, b, "id", id, sizeof id)) cJSON_AddStringToObject(args, "p_user", id);
+        else goto fail;
+        call_reply(r, "friend_request", args, "result");
+    } else if (body_uuid(r, b, "id", id, sizeof id)) {
+        cJSON_AddStringToObject(args, "p_user", id);
+        call_reply(r, strcmp(action, "accept") == 0 ? "friend_accept" : "friend_remove", args, NULL);
+    } else {
+        goto fail;
+    }
+    cJSON_Delete(b);
+    return;
+fail:
+    cJSON_Delete(args);
+    cJSON_Delete(b);
+}
+
+static void h_room(req *r, const char *sub) {
+    if (!logged_in(r) || !game_ok(r)) return;
+    int get = strcmp(r->method, "GET") == 0, post = strcmp(r->method, "POST") == 0, patch = strcmp(r->method, "PATCH") == 0;
+    if (get) social_sync_if_older(2000);
+    if (!*sub && get) {
+        cJSON *j = cJSON_CreateObject(), *room = my_room(r);
+        cJSON_AddItemToObject(j, "room", room ? room : cJSON_CreateNull());
+        send_json(r, 200, j);
+        return;
+    }
+    if (strcmp(sub, "messages") == 0 && get) {
+        char v[32];
+        query_param(r, "since", v, sizeof v);
+        long long next = 0;
+        cJSON *room = my_room(r), *msgs = room ? social_messages(atoll(v), &next) : cJSON_CreateArray();
+        cJSON_Delete(room);
+        cJSON *j = cJSON_CreateObject();
+        cJSON_AddItemToObject(j, "messages", msgs);
+        cJSON_AddNumberToObject(j, "next", (double)next);
+        send_json(r, 200, j);
+        return;
+    }
+    if (!(post || patch)) {
+        send_error(r, 405, "method", "méthode non prise en charge ici");
+        return;
+    }
+    cJSON *b = body_object(r);
+    if (!b) return;
+    cJSON *args = cJSON_CreateObject();
+    char id[64];
+    if (!*sub && post) { /* nouvelle room */
+        cJSON_AddStringToObject(args, "p_game", r->slug);
+        const char *join = cJSON_GetStringValue(cJSON_GetObjectItem(b, "join"));
+        if (join) cJSON_AddStringToObject(args, "p_join", join);
+        const cJSON *max = cJSON_GetObjectItem(b, "max_members");
+        if (cJSON_IsNumber(max)) cJSON_AddNumberToObject(args, "p_max", max->valuedouble);
+        const cJSON *data = cJSON_GetObjectItem(b, "data");
+        if (data) cJSON_AddItemToObject(args, "p_data", cJSON_Duplicate(data, 1));
+        call_reply(r, "room_create", args, "room");
+    } else if (strcmp(sub, "join") == 0 && post) {
+        const char *code = cJSON_GetStringValue(cJSON_GetObjectItem(b, "code"));
+        if (code && *code) cJSON_AddStringToObject(args, "p_code", code);
+        else if (body_uuid(r, b, "id", id, sizeof id)) cJSON_AddStringToObject(args, "p_room", id);
+        else goto fail;
+        cJSON_AddStringToObject(args, "p_game", r->slug);
+        call_reply(r, "room_join", args, "room");
+    } else if (!need_room(r)) {
+        goto fail;
+    } else if (!*sub && patch) { /* hôte : réglages et données */
+        cJSON_AddItemToObject(args, "p", cJSON_Duplicate(b, 1));
+        call_reply(r, "room_update", args, "room");
+    } else if (strcmp(sub, "me") == 0 && patch) {
+        cJSON_AddItemToObject(args, "p", cJSON_Duplicate(b, 1));
+        call_reply(r, "room_set_member", args, "room");
+    } else if (strcmp(sub, "leave") == 0 && post) {
+        call_reply(r, "room_leave", args, NULL);
+    } else if ((strcmp(sub, "invite") == 0 || strcmp(sub, "kick") == 0 || strcmp(sub, "host") == 0) && post) {
+        if (!body_uuid(r, b, "id", id, sizeof id)) goto fail;
+        cJSON_AddStringToObject(args, "p_user", id);
+        if (strcmp(sub, "invite") == 0) call_reply(r, "room_invite", args, "invite");
+        else call_reply(r, strcmp(sub, "kick") == 0 ? "room_kick" : "room_transfer", args, "room");
+    } else if (strcmp(sub, "messages") == 0 && post) {
+        const cJSON *text = cJSON_GetObjectItem(b, "text"), *data = cJSON_GetObjectItem(b, "data");
+        const char *to = cJSON_GetStringValue(cJSON_GetObjectItem(b, "to"));
+        if (cJSON_IsString(text)) cJSON_AddStringToObject(args, "p_text", text->valuestring);
+        if (data && !cJSON_IsNull(data)) cJSON_AddItemToObject(args, "p_data", cJSON_Duplicate(data, 1));
+        if (to && uuid_ok(to)) cJSON_AddStringToObject(args, "p_to", to);
+        call_reply(r, "room_message", args, "id");
+    } else {
+        send_error(r, 404, "not_found", "point d'entrée inconnu (voir docs/API.md)");
+        goto fail;
+    }
+    cJSON_Delete(b);
+    return;
+fail:
+    cJSON_Delete(args);
+    cJSON_Delete(b);
+}
+
+/* GET /v1/invites, POST /v1/invites/<id>/accept|decline */
+static void h_invites(req *r, const char *sub) {
+    if (!logged_in(r) || !game_ok(r)) return;
+    social_sync_if_older(2000);
+    cJSON *snap = social_snapshot();
+    cJSON *mine = cJSON_CreateArray(); /* invitations pour ce jeu */
+    const cJSON *e;
+    cJSON_ArrayForEach(e, cJSON_GetObjectItem(snap, "invites")) {
+        const char *g = cJSON_GetStringValue(cJSON_GetObjectItem(e, "game"));
+        if (g && strcmp(g, r->slug) == 0) cJSON_AddItemToArray(mine, cJSON_Duplicate(e, 1));
+    }
+    cJSON_Delete(snap);
+    if (!*sub) {
+        if (strcmp(r->method, "GET") != 0) {
+            cJSON_Delete(mine);
+            send_error(r, 405, "method", "GET seulement");
+            return;
+        }
+        cJSON *j = cJSON_CreateObject();
+        cJSON_AddItemToObject(j, "invites", mine);
+        send_json(r, 200, j);
+        return;
+    }
+    char id[64] = "";
+    const char *slash = strchr(sub, '/');
+    size_t len = slash ? (size_t)(slash - sub) : strlen(sub);
+    if (len < sizeof id) memcpy(id, sub, len), id[len] = '\0';
+    const char *what = slash ? slash + 1 : "";
+    const cJSON *inv = NULL;
+    cJSON_ArrayForEach(e, mine) if (strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(e, "id")) ?: "", id) == 0) inv = e;
+    if (strcmp(r->method, "POST") != 0 || (strcmp(what, "accept") != 0 && strcmp(what, "decline") != 0)) {
+        send_error(r, 404, "not_found", "point d'entrée inconnu (voir docs/API.md)");
+    } else if (!inv) {
+        send_social_error(r, 404, "invite_not_found");
+    } else {
+        cJSON *args = cJSON_CreateObject();
+        if (strcmp(what, "accept") == 0) {
+            cJSON_AddStringToObject(args, "p_room", cJSON_GetStringValue(cJSON_GetObjectItem(inv, "room")));
+            cJSON_AddStringToObject(args, "p_game", r->slug);
+            call_reply(r, "room_join", args, "room");
+        } else {
+            cJSON_AddStringToObject(args, "p_invite", id);
+            call_reply(r, "invite_decline", args, NULL);
+        }
+    }
+    cJSON_Delete(mine);
 }
 
 /* ---------- aiguillage ---------- */
@@ -782,14 +1136,25 @@ static void route(req *r) {
     else if (is(r, "DELETE", "/v1/presence")) h_presence(r, 1);
     else if (is(r, "POST", "/v1/notify")) h_notify(r);
     else if (is(r, "POST", "/v1/launcher/show")) {
-        push_ui(API_UI_SHOW, 0, r->slug, "");
+        cJSON *b = parse_body(r); /* {"page": "friends"} : ouvre aussi la liste d'amis */
+        const char *page = cJSON_GetStringValue(cJSON_GetObjectItem(b, "page"));
+        push_ui(API_UI_SHOW, 0, r->slug, page && strcmp(page, "friends") == 0 ? "friends" : "");
+        cJSON_Delete(b);
         send_ok(r);
-    } else if (strcmp(r->path, "/v1/storage") == 0) h_storage(r, NULL);
+    } else if (is(r, "GET", "/v1/account")) h_account(r);
+    else if (is(r, "GET", "/v1/friends")) h_friends(r);
+    else if (strncmp(r->path, "/v1/friends/", 12) == 0 && (strcmp(r->method, "POST") == 0 || strcmp(r->method, "DELETE") == 0))
+        h_friend_action(r, r->path + 12);
+    else if (strcmp(r->path, "/v1/room") == 0) h_room(r, "");
+    else if (strncmp(r->path, "/v1/room/", 9) == 0) h_room(r, r->path + 9);
+    else if (strcmp(r->path, "/v1/invites") == 0) h_invites(r, "");
+    else if (strncmp(r->path, "/v1/invites/", 12) == 0) h_invites(r, r->path + 12);
+    else if (strcmp(r->path, "/v1/storage") == 0) h_storage(r, NULL);
     else if (strncmp(r->path, "/v1/storage/", 12) == 0) h_storage(r, r->path + 12);
     else if (is(r, "GET", "/v1/events")) h_events(r);
     else {
         static const char *known[] = {"/v1/info", "/v1/player", "/v1/player/skin", "/v1/game", "/v1/games", "/v1/update",
-                                      "/v1/presence", "/v1/notify", "/v1/launcher/show", "/v1/events"};
+                                      "/v1/presence", "/v1/notify", "/v1/launcher/show", "/v1/events", "/v1/account", "/v1/friends"};
         for (size_t i = 0; i < sizeof known / sizeof known[0]; i++)
             if (strcmp(r->path, known[i]) == 0) {
                 send_error(r, 405, "method", "méthode non prise en charge ici");
@@ -862,6 +1227,11 @@ static void *client_thread(void *arg) {
     header(buf, "Origin", r.origin, sizeof r.origin);
     header(buf, "Authorization", r.auth, sizeof r.auth);
     if (!r.auth[0]) header(buf, "X-Stroka-Token", r.auth, sizeof r.auth);
+    if (strcmp(r.method, "POST") == 0) { /* clients sans PATCH ni DELETE (HttpURLConnection de Java) : POST + cet en-tête */
+        char ov[8];
+        header(buf, "X-HTTP-Method-Override", ov, sizeof ov);
+        if (strcmp(ov, "PATCH") == 0 || strcmp(ov, "DELETE") == 0 || strcmp(ov, "PUT") == 0) snprintf(r.method, sizeof r.method, "%s", ov);
+    }
 
     if (r.origin[0] || !host_ok(r.host)) {
         send_error(&r, 403, "forbidden", "requêtes locales seulement (pas depuis un navigateur)");

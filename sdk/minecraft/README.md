@@ -40,6 +40,33 @@ public class MonModClient implements ClientModInitializer {
 }
 ```
 
+## Inviter ses amis sur le serveur du pack
+
+Les amis viennent du **compte Stroka** du joueur (bouton **Amis** du launcher). Exemple : un ami accepte
+l'invitation, le launcher lance le pack, et le mod l'envoie sur le serveur de la room.
+
+```java
+// hôte : room avec l'adresse du serveur, puis invitation (appels bloquants : hors du fil du jeu)
+StrokaApi.async(() -> {
+    JsonObject data = new JsonObject();
+    data.addProperty("serveur", "play.monserveur.fr");
+    JsonObject options = new JsonObject();
+    options.add("data", data);
+    if (StrokaApi.createRoom(options) == null && "not_logged_in".equals(StrokaApi.lastErrorCode()))
+        StrokaApi.openFriends();
+    return StrokaApi.inviteFriend(amiId);
+});
+
+// invité : lancé depuis l'invitation, il rejoint le serveur noté dans la room
+if (StrokaApi.launchRoomId() != null) {
+    StrokaApi.async(StrokaApi::room).thenAccept(room -> {
+        if (room == null) return;
+        String serveur = room.getAsJsonObject("data").get("serveur").getAsString();
+        MinecraftClient.getInstance().execute(() -> /* ConnectScreen.connect(…, ServerAddress.parse(serveur), …) */ {});
+    });
+}
+```
+
 ## NeoForge
 
 ```java
@@ -79,5 +106,15 @@ public class StrokaEvents {
 | `notify(message, Kind)` | notification (`INFO`, `SUCCESS`, `ERROR`) |
 | `showLauncher()` | ramène le launcher au premier plan |
 | `storageGet`, `storageSet`, `storageDelete`, `storageKeys` | stockage du pack (`JsonElement`) |
-| `listen(listener)` | événements (`player`, `update`, `games`, `installed`, `shutdown`), dans un fil de fond |
+| `openFriends()` | ouvre la liste d'amis du launcher (connexion au compte Stroka) |
+| `account()`, `friends()` | compte Stroka ; `{friends, incoming, outgoing}` (présence, jeu, room de chaque ami) |
+| `sendFriendRequest(pseudo)`, `acceptFriend`, `declineFriend`, `removeFriend` | demandes et amis |
+| `room()`, `launchRoomId()` | room du joueur dans ce pack ; room donnée au lancement (`STROKA_ROOM`) |
+| `createRoom(options)`, `joinRoom(id)`, `joinRoomByCode(code)`, `leaveRoom()` | créer, entrer, sortir |
+| `updateRoom(changements)`, `setRoomMember(changements)`, `setReady(bool)` | hôte : réglages et `data` ; ma place |
+| `inviteFriend(id)`, `kickMember(id)`, `transferHost(id)` | inviter ; hôte : exclure, passer la main |
+| `sendRoomMessage(texte, data, à)` | message à la room (les messages arrivent par `listen`, type `room.message`) |
+| `invites()`, `acceptInvite(id)`, `declineInvite(id)` | invitations reçues pour ce pack |
+| `lastErrorCode()`, `lastError()` | code (`not_logged_in`, `room_full`…) et texte de la dernière erreur du fil |
+| `listen(listener)` | événements (`player`, `update`, `games`, `installed`, `shutdown`, `account`, `friends`, `friend.request`, `invite`, `room`, `room.message`), dans un fil de fond |
 | `async(appel)` | exécute un appel bloquant hors du fil du jeu (`CompletableFuture`) |

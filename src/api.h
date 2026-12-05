@@ -12,6 +12,7 @@
 
 #include <stddef.h>
 
+#include "../third_party/cjson/cJSON.h"
 #include "pack.h"
 #include "util.h"
 
@@ -59,5 +60,16 @@ int api_poll_ui(api_ui_msg *out);
 
 /* Statut envoyé par le jeu en cours (« Niveau 3 », « En ligne · 4 joueurs »…) ; chaînes vides sinon */
 void api_presence(const char *slug, char *state, size_t n, char *details, size_t m);
+
+/* Partie en cours (la plus récente) : 1 et son jeu, son nom et son statut ; 0 si aucun jeu ne tourne.
+ * Chaque sortie peut être NULL. */
+int api_running_game(char *slug, size_t n, char *name, size_t nn, char *state, size_t sn, char *details, size_t dn);
+/* Nom affiché d'un jeu ou pack ; 0 si connu */
+int api_game_name(const char *slug, char *out, size_t n);
+
+/* ---------- compte Stroka, amis et rooms (social.c) ---------- */
+
+/* Événement pour les jeux (data pris en charge) ; game : seul ce jeu le reçoit (NULL ou "" : tous) */
+void api_social_event(const char *type, const char *game, cJSON *data);
 
 #endif
