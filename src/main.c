@@ -149,14 +149,9 @@ static int do_account(int argc, char **argv) {
             return 1;
         }
     } else if (argc > 4 && strcmp(argv[2], "signup") == 0) {
-        int confirm = 0;
-        if (read_password(pw, sizeof pw) != 0 || social_sign_up(argv[3], pw, argv[4], &confirm) != 0) {
+        if (read_password(pw, sizeof pw) != 0 || social_sign_up(argv[3], pw, argv[4]) != 0) {
             printf("  \033[31mInscription impossible : %s\033[0m\n", last_error());
             return 1;
-        }
-        if (confirm) {
-            printf("  Compte créé : ouvre le lien reçu par e-mail, puis « %s account login %s ».\n", argv[0], argv[3]);
-            return 0;
         }
     } else if (argc > 2 && strcmp(argv[2], "logout") == 0) {
         social_sign_out();

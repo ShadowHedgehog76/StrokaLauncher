@@ -275,11 +275,9 @@ const char *social_error_text(const char *code) {
 int social_call(const char *fn, cJSON *args, cJSON **out, char *err, size_t n) {
     if (out) *out = NULL;
     err[0] = '\0';
-    char name[64];
-    snprintf(name, sizeof name, "stroka_%s", fn);
     cJSON *res = NULL;
     int tok;
-    long st = rpc(name, args, &res, &tok);
+    long st = rpc(fn, args, &res, &tok);
     cJSON_Delete(args);
     const char *code = NULL;
     if (tok == TOK_NONE) code = "not_logged_in";
@@ -314,7 +312,7 @@ static cJSON *ids_diff(const cJSON *a, const cJSON *b) {
     return out;
 }
 
-/* Applique une réponse de stroka_sync (verrou tenu) */
+/* Applique une réponse de strokalauncher_sync (verrou tenu) */
 static void apply_locked(cJSON *res, ev_list *ev) {
     int changed = 0;
     cJSON *me = cJSON_DetachItemFromObject(res, "me");
@@ -460,7 +458,7 @@ static void sync_once(void) {
     cJSON_AddItemToObject(args, "p", p);
     cJSON *res = NULL;
     int tok;
-    long st = rpc("stroka_sync", args, &res, &tok);
+    long st = rpc("sync", args, &res, &tok);
     cJSON_Delete(args);
     if (tok == TOK_NONE) {
         /* plus de session : drop_session a déjà tout effacé */
@@ -620,9 +618,8 @@ int social_sign_in(const char *email, const char *password) {
     return 0;
 }
 
-int social_sign_up(const char *email, const char *password, const char *username, int *confirm) {
+int social_sign_up(const char *email, const char *password, const char *username) {
     social_start();
-    *confirm = 0;
     if (!username || strlen(username) < 3 || strlen(username) > 20 ||
         strspn(username, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_") != strlen(username)) {
         set_error("pseudo : 3 à 20 caractères parmi lettres, chiffres et _");
@@ -632,7 +629,7 @@ int social_sign_up(const char *email, const char *password, const char *username
     cJSON *a = cJSON_CreateObject();
     cJSON_AddStringToObject(a, "p_username", username);
     http_resp r;
-    int rc = sb_rpc(NULL, "stroka_username_available", a, &r);
+    int rc = sb_rpc(NULL, "username_available", a, &r);
     cJSON_Delete(a);
     if (rc != 0) {
         http_resp_free(&r);
@@ -651,13 +648,9 @@ int social_sign_up(const char *email, const char *password, const char *username
         return -1;
     }
     sb_session s = {0};
-    if (sb_sign_up(email, password, username, &s, confirm) != 0) {
+    if (sb_sign_up(email, password, username, &s) != 0) {
         sb_session_free(&s);
         return -1;
-    }
-    if (*confirm) {
-        sb_session_free(&s);
-        return 0;
     }
     take_session(&s);
     return 0;

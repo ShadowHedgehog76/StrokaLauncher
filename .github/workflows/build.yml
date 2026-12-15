@@ -4,8 +4,8 @@
 # Tag « v* » (ex : git tag v1.0.0 && git push origin v1.0.0) : release GitHub avec les paquets.
 #
 # Secrets du dépôt (Settings → Secrets and variables → Actions) :
-#   SUPABASE_URL  https://xxxx.supabase.co
-#   SUPABASE_KEY  clé publishable (sb_publishable_…) — jamais la clé service_role / sb_secret_…
+#   SUPABASE_URL  https://database.stroka.cloud
+#   SUPABASE_KEY  clé publique (anon ou sb_publishable_…) — jamais la clé service_role / sb_secret_…
 
 name: Build
 

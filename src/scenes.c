@@ -37,7 +37,7 @@ int scenes_fetch_for(const pack_list *l) {
         sb_free(&ids);
         return 0;
     }
-    char *path = xasprintf("/rest/v1/scenes?select=id,name,data,updated_at&id=in.(%s)", ids.s);
+    char *path = xasprintf("/rest/v1/" SB_PREFIX "scenes?select=id,name,data,updated_at&id=in.(%s)", ids.s);
     sb_free(&ids);
     http_resp r;
     int rc = sb_request("GET", path, NULL, NULL, NULL, 0, &r);

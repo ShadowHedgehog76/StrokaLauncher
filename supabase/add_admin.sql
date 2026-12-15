@@ -3,9 +3,9 @@
 --    (email + mot de passe, coche « Auto Confirm User »).
 -- 2. Remplace l'email ci-dessous puis exécute ce script dans le SQL Editor.
 
-insert into public.admins (user_id)
+insert into public.strokalauncher_admins (user_id)
 select id from auth.users where email = 'ton-email@exemple.com'
 on conflict do nothing;
 
 -- Vérification : doit afficher une ligne
-select a.user_id, u.email from public.admins a join auth.users u on u.id = a.user_id;
+select a.user_id, u.email from public.strokalauncher_admins a join auth.users u on u.id = a.user_id;

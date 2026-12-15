@@ -348,7 +348,7 @@ int packs_fetch(pack_list *out, const char *token) {
     }
     char *cache = path_join(data_dir(), "packs_cache.json");
     /* pack_files(*) : toutes les colonnes présentes (« parts » n'existe pas sur une base pas encore mise à jour) */
-    const char *path = "/rest/v1/packs?select=*,pack_files(*)&order=sort_order.asc,name.asc";
+    const char *path = "/rest/v1/" SB_PREFIX "packs?select=*,pack_files:" SB_PREFIX "pack_files(*)&order=sort_order.asc,name.asc";
     http_resp r;
     char *keys = g_keys[0] ? xasprintf("x-stroka-keys: %s", g_keys) : NULL;
     /* « games » : ce launcher sait installer les jeux externes (les anciens ne les reçoivent pas, voir schema.sql) */

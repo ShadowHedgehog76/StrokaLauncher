@@ -4,7 +4,7 @@
 /* Compte Stroka, amis et rooms.
  *
  * Le launcher garde la session Supabase du joueur (data/stroka_account.json, lisible par lui seul) et se synchronise avec la
- * fonction SQL stroka_sync (supabase/schema.sql) : présence, amis, demandes d'ami, invitations, room et messages.
+ * fonction SQL strokalauncher_sync (supabase/schema.sql) : présence, amis, demandes d'ami, invitations, room et messages.
  * Rythme : toutes les 2 s dans une room, 5 s quand un jeu tourne ou que la fenêtre est visible, 15 s sinon ; une
  * action (inviter, rejoindre…) synchronise tout de suite. Chaque changement devient un événement de l'API locale.
  *
@@ -26,8 +26,8 @@ int social_version(void);           /* augmente à chaque changement de l'état 
 /* ---------- compte (bloquant ; 0 si OK, sinon last_error()) ---------- */
 
 int social_sign_in(const char *email, const char *password);
-/* Inscription. *confirm = 1 : Supabase a envoyé un e-mail de confirmation, se connecter après l'avoir ouvert */
-int social_sign_up(const char *email, const char *password, const char *username, int *confirm);
+/* Inscription, puis connexion immédiate (aucun e-mail de confirmation) */
+int social_sign_up(const char *email, const char *password, const char *username);
 void social_sign_out(void);
 int social_set_profile(const char *username, const char *display_name); /* NULL : inchangé */
 int social_set_status(const char *status);                              /* online, busy, invisible */

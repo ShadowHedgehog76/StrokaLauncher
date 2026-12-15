@@ -13,12 +13,14 @@
 #define SUPABASE_KEY ""
 #endif
 
-#define SUPABASE_BUCKET "packs"
+/* Base partagée avec d'autres projets : tables, fonctions et bucket du launcher portent ce préfixe */
+#define SB_PREFIX "strokalauncher_"
+#define SUPABASE_BUCKET SB_PREFIX "packs"
 
 int supabase_configured(void);
 
 /* Requête vers l'API REST / Auth / Storage.
- * path : ex. "/rest/v1/packs?select=*". token : JWT utilisateur ou NULL (accès public).
+ * path : ex. "/rest/v1/" SB_PREFIX "packs?select=*". token : JWT utilisateur ou NULL (accès public).
  * extra : en-têtes supplémentaires (terminés par NULL) ou NULL. */
 int sb_request(const char *method, const char *path, const char *token, const char *const *extra, const void *body,
                size_t body_len, http_resp *r);
@@ -46,10 +48,10 @@ typedef struct {
 void sb_session_set_file(const char *name);
 
 int sb_sign_in(const char *email, const char *password, sb_session *s);
-/* Inscription ; *confirm = 1 si Supabase attend la confirmation de l'adresse (pas de session tout de suite) */
-int sb_sign_up(const char *email, const char *password, const char *username, sb_session *s, int *confirm);
+/* Inscription, puis connexion immédiate (le serveur confirme les comptes d'office : il n'envoie pas d'e-mail) */
+int sb_sign_up(const char *email, const char *password, const char *username, sb_session *s);
 void sb_sign_out(const char *access_token); /* révoque la session côté serveur (sans attendre de réponse utile) */
-/* Appel d'une fonction SQL (POST /rest/v1/rpc/<fn>) ; args : objet JSON des paramètres (NULL : aucun) */
+/* Appel d'une fonction SQL (POST /rest/v1/rpc/<SB_PREFIX><fn>) ; args : objet JSON des paramètres (NULL : aucun) */
 int sb_rpc(const char *token, const char *fn, const cJSON *args, http_resp *r);
 int sb_refresh(sb_session *s);
 int sb_refresh_status(sb_session *s, long *http_status); /* *http_status : 0 sans réponse (hors ligne), 400 session révoquée… */

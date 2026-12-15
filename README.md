@@ -59,11 +59,12 @@ l'AppImage — l'archive `.tar.gz` ouvre simplement la page de téléchargement)
 (`v1.2.3`) ; une compilation locale est en version `dev` et ne se met pas à jour.
 
 
-Configuration : copie `supabase.env.example` en `supabase.env` (URL du projet et clé **publishable**,
-jamais la clé `service_role` / `sb_secret_…`). Le schéma de la base est dans `supabase/schema.sql` : à relancer
-en entier dans l'éditeur SQL de Supabase après une mise à jour (il peut être rejoué sans rien perdre). Comptes
-Stroka : *Authentication → Sign In / Providers → Email* activé ; avec « Confirm email », le joueur doit ouvrir
-le lien reçu avant de se connecter.
+Configuration : copie `supabase.env.example` en `supabase.env` (adresse du serveur et clé publique,
+jamais la clé `service_role` / `sb_secret_…`). Le serveur est un Supabase auto-hébergé, `database.stroka.cloud`,
+**partagé avec d'autres projets** : tout ce qui est au launcher (tables, fonctions, règles, bucket) commence par
+`strokalauncher_`. Le schéma est dans `supabase/schema.sql` : à relancer en entier dans l'éditeur SQL du Studio
+après une mise à jour (il peut être rejoué sans rien perdre, et ne touche à rien d'autre). Les comptes sont
+communs à tous les projets de la base ; le serveur n'envoie aucun e-mail et confirme les comptes d'office.
 
 ## Côté joueur
 
@@ -163,7 +164,7 @@ le lien reçu avant de se connecter.
   son jeu et son statut de partie. **Inviter** crée une room pour le jeu lancé (sinon le pack affiché) et y
   invite l'ami ; **Rejoindre** (invitation reçue, ou room ouverte d'un ami) lance le jeu et y entre. La room
   en cours s'affiche en haut du panneau (membres, hôte, prêts, code à copier, Quitter). Tout passe par
-  Supabase (fonctions `stroka_*` de `supabase/schema.sql`) : le launcher se synchronise toutes les 2 s dans
+  Supabase (fonctions `strokalauncher_*` de `supabase/schema.sql`) : le launcher se synchronise toutes les 2 s dans
   une room, 5 s quand un jeu tourne ou que la fenêtre est visible, 15 s sinon. Les jeux y accèdent par l'API
   locale (amis, rooms, invitations, messages : `docs/API.md`) sans jamais voir la session. En terminal :
   `stroka-cli account [login <e-mail> | signup <e-mail> <pseudo> | logout]` (mot de passe lu sur l'entrée).

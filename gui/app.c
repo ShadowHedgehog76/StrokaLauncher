@@ -227,7 +227,7 @@ static struct {
     char lib_query[64];
     float lib_scroll, rail_scroll;
     /* panneau Amis (compte Stroka) */
-    int fr_open, fr_tab, fr_confirm, fr_status;
+    int fr_open, fr_tab, fr_status;
     char fr_email[128], fr_pass[128], fr_user[24], fr_add[24];
     float fr_scroll, fr_content;
     char fr_rm[64]; /* ami à retirer (second clic dans les 4 s) */
@@ -2295,11 +2295,10 @@ static void *soc_thread(void *arg) {
         ok = social_sign_in(j->a, j->b) == 0;
         if (!ok) snprintf(msg, sizeof msg, "%s", last_error());
         break;
-    case SJ_SIGNUP: {
-        int confirm = 0;
-        ok = social_sign_up(j->a, j->b, j->c, &confirm) == 0;
-        snprintf(msg, sizeof msg, "%s", !ok ? last_error() : confirm ? "confirm" : "");
-    } break;
+    case SJ_SIGNUP:
+        ok = social_sign_up(j->a, j->b, j->c) == 0;
+        if (!ok) snprintf(msg, sizeof msg, "%s", last_error());
+        break;
     case SJ_SIGNOUT: social_sign_out(); break;
     case SJ_USERNAME:
         ok = social_set_profile(j->a, NULL) == 0;
@@ -2409,11 +2408,7 @@ static void handle_social(void) {
         return;
     }
     if (kind == SJ_SIGNIN || kind == SJ_SIGNUP) U.fr_pass[0] = '\0';
-    if (kind == SJ_SIGNUP && strcmp(msg, "confirm") == 0) {
-        U.fr_confirm = 1; /* e-mail de confirmation envoyé : on se connectera après */
-        U.fr_tab = 0;
-    } else if (kind == SJ_SIGNIN || kind == SJ_SIGNUP) {
-        U.fr_confirm = 0;
+    if (kind == SJ_SIGNIN || kind == SJ_SIGNUP) {
         ui_toast(1, kind == SJ_SIGNUP ? "Compte Stroka créé" : "Connecté à ton compte Stroka");
     } else if (kind == SJ_SIGNOUT) {
         ui_toast(0, "Déconnecté du compte Stroka");
@@ -2873,10 +2868,6 @@ static void draw_friends_panel(float appear) {
              go) &&
             ready)
             soc_start(U.fr_tab ? SJ_SIGNUP : SJ_SIGNIN, U.fr_email, U.fr_pass, U.fr_user);
-        y += 62;
-        if (U.fr_confirm)
-            text_wrap(F.semibold, "Compte créé ! Ouvre le lien reçu par e-mail pour confirmer ton adresse, puis connecte-toi ici.", x, y, 13, w,
-                      18, 3, C_OK);
     } else if (!cJSON_IsObject(me)) {
         /* session enregistrée, première synchronisation pas encore faite */
         if (strcmp(st, "offline") == 0) {

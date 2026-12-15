@@ -112,9 +112,9 @@ static int session_from_response(const http_resp *r, sb_session *s) {
 /* Messages de Supabase Auth en français */
 static void auth_error(const http_resp *r) {
     const char *b = r->body ? r->body : "";
-    if (strstr(b, "not confirmed")) set_error("adresse e-mail pas encore confirmée : ouvre le lien reçu par e-mail");
+    if (strstr(b, "not confirmed")) set_error("ce compte n'est pas encore activé sur le serveur");
     else if (strstr(b, "Invalid login credentials")) set_error("e-mail ou mot de passe incorrect");
-    else if (strstr(b, "already registered") || strstr(b, "already_exists")) set_error("un compte existe déjà avec cette adresse");
+    else if (strstr(b, "already registered") || strstr(b, "already_exists")) set_error("un compte Stroka existe déjà avec cette adresse : connecte-toi");
     else if (strstr(b, "Password should be")) set_error("mot de passe trop court (6 caractères au moins)");
     else if (strstr(b, "rate limit") || r->status == 429) set_error("trop de tentatives : réessaie dans quelques minutes");
     else if (strstr(b, "validate email") || strstr(b, "email_address_invalid")) set_error("adresse e-mail invalide");
@@ -145,8 +145,7 @@ int sb_sign_in(const char *email, const char *password, sb_session *s) {
     return rc;
 }
 
-int sb_sign_up(const char *email, const char *password, const char *username, sb_session *s, int *confirm) {
-    *confirm = 0;
+int sb_sign_up(const char *email, const char *password, const char *username, sb_session *s) {
     cJSON *b = cJSON_CreateObject();
     cJSON_AddStringToObject(b, "email", email);
     cJSON_AddStringToObject(b, "password", password);
@@ -166,7 +165,8 @@ int sb_sign_up(const char *email, const char *password, const char *username, sb
             rc = session_from_response(&r, s);
             if (rc == 0) sb_session_save(s);
         } else {
-            *confirm = 1; /* confirmation par e-mail demandée : on se connectera ensuite */
+            set_error("compte créé, mais pas encore activé par le serveur");
+            rc = -1;
         }
         cJSON_Delete(j);
     }
@@ -182,7 +182,7 @@ void sb_sign_out(const char *access_token) {
 }
 
 int sb_rpc(const char *token, const char *fn, const cJSON *args, http_resp *r) {
-    char *path = xasprintf("/rest/v1/rpc/%s", fn);
+    char *path = xasprintf("/rest/v1/rpc/" SB_PREFIX "%s", fn);
     char *body = args ? cJSON_PrintUnformatted(args) : xstrdup("{}");
     const char *extra[] = {"Content-Type: application/json", NULL};
     int rc = sb_request("POST", path, token, extra, body, strlen(body), r);
@@ -216,7 +216,7 @@ int sb_ensure_session(sb_session *s) {
 }
 
 int sb_is_admin(const sb_session *s) {
-    char *path = xasprintf("/rest/v1/admins?select=user_id&user_id=eq.%s", s->user_id);
+    char *path = xasprintf("/rest/v1/" SB_PREFIX "admins?select=user_id&user_id=eq.%s", s->user_id);
     http_resp r;
     int rc = sb_request("GET", path, s->access_token, NULL, NULL, 0, &r);
     free(path);
